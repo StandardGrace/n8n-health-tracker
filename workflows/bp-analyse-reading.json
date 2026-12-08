@@ -1,0 +1,452 @@
+{
+  "name": "BP - analyse reading",
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "name": "When called",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM bp_readings WHERE id = $1;",
+        "options": {
+          "queryReplacement": "={{ $json.id }}"
+        }
+      },
+      "name": "Load reading",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Works out where this reading's photo lives, as n8n sees the folder.\nconst PHOTO_DIR = '/home/node/.n8n-files/bp-photos';\nconst row = $input.first().json;\nif (!row || !row.id) throw new Error('Reading not found.');\nconst fileName = String(row.photo_path || '').split(/[\\\\/]/).pop();\nreturn [{ json: { ...row, photoContainerPath: fileName ? `${PHOTO_DIR}/${fileName}` : '' } }];\n"
+      },
+      "name": "Locate photo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $json.photoContainerPath }}",
+        "options": {}
+      },
+      "name": "Read photo",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        672,
+        0
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns the saved photo into text the model can receive, and keeps the photo\n// itself for the Discord message.\nconst row = $('Locate photo').first().json;\nconst item = $input.first();\nlet imageBase64 = null;\ntry {\n  if (item.binary && item.binary.data) {\n    imageBase64 = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('base64');\n  }\n} catch (e) {\n  imageBase64 = null;\n}\nreturn [{ json: { ...row, imageBase64 }, binary: imageBase64 ? item.binary : undefined }];\n"
+      },
+      "name": "Encode image",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== Settings you may want to change =====\nconst OLLAMA_URL = 'http://your-server:11434';\nconst OLLAMA_MODEL = 'qwen3-vl:8b-instruct';\n// ===========================================\n\nconst row = $input.first().json;\n\n// Deliberately says nothing about blood pressure: the model otherwise tends to\n// \"correct\" readings toward familiar values like 80. Instead it describes the\n// display's layout, so the model knows each row is one multi-digit number.\nconst prompt = [\n  'This photo shows a monochrome seven-segment LCD panel.',\n  'On the left side of the panel there are three numbers, one per row:',\n  'a large number on top, a large number in the middle, and a smaller number at the bottom.',\n  '',\n  'Each row is ONE number with two or three digits. The top number usually has three digits.',\n  'The digits in a row are right-aligned and evenly spaced.',\n  '',\n  'Important: a digit 1 lights only the two segments on the right side of its digit position,',\n  'so it looks like a thin vertical bar with empty space to its left. That empty space is part',\n  'of the same digit position. A row such as \"116\" looks like two thin bars followed by a 6:',\n  'it is still one three-digit number, 116.',\n  '',\n  'Read each row exactly as displayed, digit by digit. The numbers can be any value;',\n  'do not assume or round to a typical number.',\n  'In seven-segment digits an 8 has a middle horizontal bar and a 0 does not.',\n  'Ignore printed labels, icons, coloured bars and small symbols.',\n  'If you cannot read any of the three numbers with confidence, set \"readable\" to false.',\n  'Respond only with JSON.',\n].join('\\n');\n\nconst schema = {\n  type: 'object',\n  properties: {\n    top: { type: 'integer' },\n    middle: { type: 'integer' },\n    bottom: { type: 'integer' },\n    readable: { type: 'boolean' },\n  },\n  required: ['top', 'middle', 'bottom', 'readable'],\n};\n\nreturn [{\n  json: {\n    ollamaUrl: OLLAMA_URL,\n    model: OLLAMA_MODEL,\n    skip: !row.imageBase64,\n    body: {\n      model: OLLAMA_MODEL,\n      stream: false,\n      format: schema,\n      options: { temperature: 0 },\n      messages: [{ role: 'user', content: prompt, images: row.imageBase64 ? [row.imageBase64] : [] }],\n    },\n  },\n}];\n"
+      },
+      "name": "Build Ollama request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.ollamaUrl }}/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "name": "Ask Ollama",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1344,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads the model's answer, checks it, decides ok / check / failed, and\n// writes the Discord message (with a fix link that has the numbers filled in).\n\n// ===== Settings you may want to change =====\nconst TZ = 'America/Toronto';\nconst FIX_FORM_URL = 'http://your-server:5678/form/bp-fix';   // production URL of \"BP - fix reading\"\n// ===========================================\n\n// WHO/ISH classification. When systolic and diastolic fall in different\n// bands, the higher band wins. (The database has the same rule as bp_category().)\nfunction whoCategory(sys, dia) {\n  const names = ['Optimal', 'Normal', 'High normal',\n    'Mild hypertension', 'Moderate hypertension', 'Severe hypertension'];\n  const sysBand = sys < 120 ? 0 : sys < 130 ? 1 : sys < 140 ? 2 : sys < 160 ? 3 : sys < 180 ? 4 : 5;\n  const diaBand = dia < 80 ? 0 : dia < 85 ? 1 : dia < 90 ? 2 : dia < 100 ? 3 : dia < 110 ? 4 : 5;\n  return names[Math.max(sysBand, diaBand)];\n}\n// The UA-651's own measurement limits.\nfunction rangeProblems(sys, dia, pul) {\n  const p = [];\n  if (sys === null || sys < 60 || sys > 279) p.push('Systolic missing or out of range');\n  if (dia === null || dia < 40 || dia > 200) p.push('Diastolic missing or out of range');\n  if (pul === null || pul < 40 || pul > 180) p.push('Pulse missing or out of range');\n  if (sys !== null && dia !== null && sys <= dia) p.push('Systolic is not higher than diastolic');\n  return p;\n}\n\nconst row = $('Encode image').first().json;\nconst model = $('Build Ollama request').first().json.model;\nconst resp = $input.first().json || {};\nconst toInt = (v) => (v !== null && v !== undefined && v !== '' && Number.isInteger(Number(v)) ? Number(v) : null);\n\nconst problems = [];\nlet parsed = null;\nif (!row.imageBase64) {\n  problems.push('Photo could not be loaded');\n} else {\n  const raw = resp.message && typeof resp.message.content === 'string' ? resp.message.content : '';\n  if (!raw) {\n    problems.push(resp.error ? `Model request failed: ${String(resp.error.message || resp.error)}` : 'No answer from model');\n  } else {\n    try {\n      parsed = JSON.parse(raw);\n    } catch (e) {\n      const m = raw.match(/\\{[\\s\\S]*\\}/);\n      if (m) { try { parsed = JSON.parse(m[0]); } catch (e2) { /* handled below */ } }\n      if (!parsed) problems.push('Model answer was not valid JSON');\n    }\n  }\n}\n\nconst sys = parsed ? toInt(parsed.top) : null;\nconst dia = parsed ? toInt(parsed.middle) : null;\nconst pul = parsed ? toInt(parsed.bottom) : null;\nif (parsed) {\n  if (parsed.readable === false) problems.push('Model said the display was hard to read');\n  problems.push(...rangeProblems(sys, dia, pul));\n}\nconst status = !parsed ? 'failed' : problems.length ? 'check' : 'ok';\n\n// Keep the time note written at upload (e.g. \"No date in photo; used upload time\").\nconst uploadNote = String(row.notes || '').trim();\nconst notes = [...problems, uploadNote].filter(Boolean).join('; ') || null;\n\nlet taken = DateTime.fromISO(String(row.taken_at));\nif (!taken.isValid) taken = DateTime.fromJSDate(new Date(row.taken_at));\nconst timeLabel = taken.setZone(TZ).toFormat('ccc d LLL, HH:mm');\nconst timeExtra = row.time_source === 'upload' ? ' (upload time; the photo had no date)' : '';\nconst q = (v) => (v === null ? '' : String(v));\nconst fixLink = `${FIX_FORM_URL}?Reading=${row.id}&Systolic=${q(sys)}&Diastolic=${q(dia)}&Pulse=${q(pul)}`;\n\nconst sections = [];\nif (status === 'check') sections.push(`⚠️ Check: ${problems.join('; ')}`);\nif (status === 'failed') sections.push(`❌ Couldn't read this one: ${problems.join('; ')}`);\nconst reading = status === 'failed'\n  ? 'No numbers read. Enter them with the link below.'\n  : `**${sys ?? '?'}/${dia ?? '?'}** · pulse ${pul ?? '?'}${status === 'ok' ? ` · ${whoCategory(sys, dia)}` : ''}`;\nsections.push([`🩺 Reading #${row.id} · ${timeLabel}${timeExtra}`, reading].join('\\n'));\nsections.push(`✏️ Wrong? Fix it: <${fixLink}>`);\n\nreturn [{\n  json: {\n    id: row.id,\n    systolic: sys,\n    diastolic: dia,\n    pulse: pul,\n    status,\n    notes,\n    model,\n    discordText: sections.join('\\n\\n'),\n  },\n}];\n"
+      },
+      "name": "Parse reading",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1568,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "bp_readings"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $json.id }}",
+            "systolic": "={{ $json.systolic }}",
+            "diastolic": "={{ $json.diastolic }}",
+            "pulse": "={{ $json.pulse }}",
+            "status": "={{ $json.status }}",
+            "notes": "={{ $json.notes }}",
+            "model": "={{ $json.model }}"
+          },
+          "matchingColumns": [
+            "id"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "systolic",
+              "displayName": "systolic",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "diastolic",
+              "displayName": "diastolic",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pulse",
+              "displayName": "pulse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "model",
+              "displayName": "model",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Save results",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1792,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// The database step dropped the photo; bring it back for the Discord message.\nconst enc = $('Encode image').first();\nreturn [{ json: $('Parse reading').first().json, binary: enc.binary }];\n"
+      },
+      "name": "Restore photo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2016,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "leftValue": "={{ !!($binary && $binary.data) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Has photo?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formData",
+              "name": "payload_json",
+              "value": "={{ JSON.stringify({ username: 'BP Log', content: $json.discordText }) }}"
+            },
+            {
+              "parameterType": "formBinaryData",
+              "name": "files[0]",
+              "inputDataFieldName": "data"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Send to Discord with photo",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2464,
+        -100
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ username: 'BP Log', content: $json.discordText }) }}",
+        "options": {}
+      },
+      "name": "Send to Discord (no photo)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2464,
+        100
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When called": {
+      "main": [
+        [
+          {
+            "node": "Load reading",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load reading": {
+      "main": [
+        [
+          {
+            "node": "Locate photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Locate photo": {
+      "main": [
+        [
+          {
+            "node": "Read photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read photo": {
+      "main": [
+        [
+          {
+            "node": "Encode image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Encode image": {
+      "main": [
+        [
+          {
+            "node": "Build Ollama request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Ollama request": {
+      "main": [
+        [
+          {
+            "node": "Ask Ollama",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Ollama": {
+      "main": [
+        [
+          {
+            "node": "Parse reading",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse reading": {
+      "main": [
+        [
+          {
+            "node": "Save results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save results": {
+      "main": [
+        [
+          {
+            "node": "Restore photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore photo": {
+      "main": [
+        [
+          {
+            "node": "Has photo?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has photo?": {
+      "main": [
+        [
+          {
+            "node": "Send to Discord with photo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send to Discord (no photo)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": []
+}

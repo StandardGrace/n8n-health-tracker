@@ -1,0 +1,267 @@
+{
+  "name": "BP - one-time migration from Sheets",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Run once",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT count(*)::int AS n FROM bp_readings;",
+        "options": {}
+      },
+      "name": "Count existing rows",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Safety check: only run against an empty table, so running this twice\n// can't create duplicate readings.\nconst n = Number($input.first().json.n || 0);\nif (n > 0) {\n  throw new Error(`bp_readings already has ${n} row(s). The migration looks like it has already been run, so nothing was imported.`);\n}\nreturn [{ json: { ok: true } }];\n"
+      },
+      "name": "Stop if not empty",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "mode": "url",
+          "value": "https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Readings"
+        },
+        "options": {}
+      },
+      "name": "Get Readings sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        672,
+        0
+      ],
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns each sheet row into a bp_readings row.\nconst toInt = (v) => {\n  const s = String(v ?? '').trim();\n  return /^\\d+$/.test(s) ? Number(s) : null;\n};\n\nconst out = [];\nlet skipped = 0;\nfor (const item of $input.all()) {\n  const r = item.json;\n  const ts = String(r.Timestamp || '').trim();\n  if (!ts || !DateTime.fromISO(ts, { setZone: true }).isValid) { skipped++; continue; }\n  const notes = String(r.Notes || '').trim();\n  out.push({\n    json: {\n      taken_at: ts,\n      // The BP workflow wrote \"...used upload time\" in Notes when the photo had no date.\n      time_source: /used upload time/i.test(notes) ? 'upload' : 'photo',\n      systolic: toInt(r.Systolic),\n      diastolic: toInt(r.Diastolic),\n      pulse: toInt(r.Pulse),\n      status: String(r.Status || '').trim().toUpperCase() === 'OK' ? 'ok' : 'check',\n      notes: notes || null,\n      photo_path: String(r.Photo || '').trim() || null,\n    },\n  });\n}\nif (!out.length) throw new Error('No readings found in the sheet.');\nif (skipped) console.log(`Skipped ${skipped} row(s) with no valid timestamp.`);\nreturn out;\n"
+      },
+      "name": "Map rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "bp_readings"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "taken_at",
+              "displayName": "taken_at",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "time_source",
+              "displayName": "time_source",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "systolic",
+              "displayName": "systolic",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "diastolic",
+              "displayName": "diastolic",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pulse",
+              "displayName": "pulse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "photo_path",
+              "displayName": "photo_path",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Insert readings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT count(*)::int AS imported, min(taken_at) AS first_reading, max(taken_at) AS last_reading FROM bp_readings;",
+        "options": {}
+      },
+      "name": "Show result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1344,
+        0
+      ],
+      "executeOnce": true
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Run once": {
+      "main": [
+        [
+          {
+            "node": "Count existing rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count existing rows": {
+      "main": [
+        [
+          {
+            "node": "Stop if not empty",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop if not empty": {
+      "main": [
+        [
+          {
+            "node": "Get Readings sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Readings sheet": {
+      "main": [
+        [
+          {
+            "node": "Map rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map rows": {
+      "main": [
+        [
+          {
+            "node": "Insert readings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert readings": {
+      "main": [
+        [
+          {
+            "node": "Show result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}

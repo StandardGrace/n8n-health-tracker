@@ -1,0 +1,398 @@
+{
+  "name": "Food - photo to log",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Food log",
+        "formDescription": "One photo per entry: a meal, a snack or a drink. Add a note only if you want to; anything you write outranks the AI's guess.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Photo",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".jpg,.jpeg,.png",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Notes",
+              "fieldType": "textarea",
+              "requiredField": false,
+              "placeholder": "Optional, e.g. tea, black / the special dressing"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Food photo form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "6e09537a-ed27-4843-a80f-83b785ca125e",
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Works out when and where the photo was taken, fingerprints the file for\n// duplicate checks, and gets the upload ready.\n\n// ===== Settings you may want to change =====\nconst TZ = 'America/Toronto';\nconst PHOTO_DIR = '/home/node/.n8n-files/food-log/photos';             // the folder as n8n sees it\nconst PHOTO_DISPLAY_DIR = '\\\\\\\\your-nas\\\\health\\\\food-log\\\\photos'; // the same folder from your PC\n// ===========================================\n\n// ---- Minimal EXIF reader (JPEG only, no extra libraries needed) ----\n// Returns { date: {value, offset} | null, lat, lon } or null if the photo has no EXIF.\nfunction readExif(buf) {\n  if (!buf || buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8) return null; // not a JPEG\n  let pos = 2;\n  while (pos + 4 <= buf.length) {\n    if (buf[pos] !== 0xFF) return null;\n    const marker = buf[pos + 1];\n    if (marker === 0xDA || marker === 0xD9) return null; // reached image data\n    const len = buf.readUInt16BE(pos + 2);\n    if (marker === 0xE1 && buf.toString('latin1', pos + 4, pos + 10) === 'Exif\\0\\0') {\n      return parseTiff(buf, pos + 10, Math.min(pos + 2 + len, buf.length));\n    }\n    pos += 2 + len;\n  }\n  return null;\n}\n\nfunction parseTiff(buf, start, end) {\n  const order = buf.toString('latin1', start, start + 2);\n  const le = order === 'II';\n  if (!le && order !== 'MM') return null;\n  const u16 = (o) => (le ? buf.readUInt16LE(o) : buf.readUInt16BE(o));\n  const u32 = (o) => (le ? buf.readUInt32LE(o) : buf.readUInt32BE(o));\n  const inRange = (o, n) => o >= start && o + n <= end;\n\n  function readIfd(offset) {\n    const tags = {};\n    const at = start + offset;\n    if (!inRange(at, 2)) return tags;\n    const count = u16(at);\n    for (let i = 0; i < count; i++) {\n      const e = at + 2 + i * 12;\n      if (!inRange(e, 12)) break;\n      const tag = u16(e);\n      const type = u16(e + 2);\n      const n = u32(e + 4);\n      if (type === 2) { // text\n        const vo = n <= 4 ? e + 8 : start + u32(e + 8);\n        if (inRange(vo, n)) tags[tag] = buf.toString('latin1', vo, vo + n).replace(/\\0+$/, '').trim();\n      } else if (type === 4 || type === 13) { // pointer / long\n        tags[tag] = u32(e + 8);\n      } else if (type === 5) { // rational(s): used for GPS degrees / minutes / seconds\n        const vo = start + u32(e + 8);\n        if (inRange(vo, n * 8)) {\n          const vals = [];\n          for (let k = 0; k < n; k++) {\n            const den = u32(vo + k * 8 + 4);\n            vals.push(den ? u32(vo + k * 8) / den : 0);\n          }\n          tags[tag] = vals;\n        }\n      }\n    }\n    return tags;\n  }\n\n  if (!inRange(start, 8)) return null;\n  const ifd0 = readIfd(u32(start + 4));\n  const exif = ifd0[0x8769] ? readIfd(ifd0[0x8769]) : {};\n  const value = exif[0x9003] || exif[0x9004] || ifd0[0x0132]; // DateTimeOriginal, Digitized, DateTime\n  const date = value ? { value, offset: exif[0x9011] || exif[0x9010] || null } : null; // offset e.g. \"-05:00\"\n\n  // GPS: 1 = N/S, 2 = latitude, 3 = E/W, 4 = longitude\n  let lat = null;\n  let lon = null;\n  const gps = ifd0[0x8825] ? readIfd(ifd0[0x8825]) : {};\n  const toDeg = (v) => (Array.isArray(v) && v.length >= 3 ? v[0] + v[1] / 60 + v[2] / 3600 : null);\n  const la = toDeg(gps[2]);\n  const lo = toDeg(gps[4]);\n  if (la !== null && lo !== null && !(la === 0 && lo === 0)) {\n    lat = Math.round((String(gps[1]).toUpperCase() === 'S' ? -la : la) * 1e6) / 1e6;\n    lon = Math.round((String(gps[3]).toUpperCase() === 'W' ? -lo : lo) * 1e6) / 1e6;\n  }\n  return { date, lat, lon };\n}\n// ---------------------------------------------------------------------\n\n// Fingerprint of the file's exact bytes (cyrb53 plus file size). The same photo\n// uploaded twice gives the same fingerprint. No extra modules needed.\nfunction fingerprint(buf) {\n  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;\n  for (let i = 0; i < buf.length; i++) {\n    const ch = buf[i];\n    h1 = Math.imul(h1 ^ ch, 2654435761);\n    h2 = Math.imul(h2 ^ ch, 1597334677);\n  }\n  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);\n  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);\n  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n  const hash = (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, '0');\n  return `${buf.length}-${hash}`;\n}\n\nconst uploaded = DateTime.now().setZone(TZ).startOf('second');\nconst input = $input.first();\nconst binary = input.binary || {};\nconst key = Object.keys(binary)[0];\nif (!key) throw new Error('No photo was uploaded.');\n\nconst buf = await this.helpers.getBinaryDataBuffer(0, key);\nconst photoHash = fingerprint(buf);\n\nlet taken = null;\nlet timeNote = '';\nlet latitude = null;\nlet longitude = null;\ntry {\n  const exif = readExif(buf);\n  if (exif) {\n    latitude = exif.lat;\n    longitude = exif.lon;\n  }\n  if (exif && exif.date) {\n    const zone = /^[+-]\\d{2}:\\d{2}$/.test(exif.date.offset || '') ? `UTC${exif.date.offset}` : TZ;\n    const dt = DateTime.fromFormat(exif.date.value, 'yyyy:MM:dd HH:mm:ss', { zone });\n    if (!dt.isValid) {\n      timeNote = 'Photo date unreadable; used upload time';\n    } else if (dt > uploaded.plus({ minutes: 10 })) {\n      timeNote = 'Photo date is in the future (camera clock?); used upload time';\n    } else {\n      taken = dt.setZone(TZ);\n    }\n  } else {\n    timeNote = 'No date in photo; used upload time';\n  }\n} catch (e) {\n  timeNote = 'Could not read photo date; used upload time';\n}\n\nconst when = taken || uploaded;\nconst rand = Math.random().toString(36).slice(2, 6);\nconst fileName = `${when.toFormat('yyyy-MM-dd_HHmmss')}_${rand}.jpg`;\n\n// The notes box: n8n names the field after its label (\"Notes\").\nconst noteEntry = Object.entries(input.json).find(([k]) => k.toLowerCase().startsWith('note'));\nconst note = noteEntry && typeof noteEntry[1] === 'string' ? noteEntry[1].trim() : '';\n\nreturn [{\n  json: {\n    eatenAt: when.toISO({ suppressMilliseconds: true }),\n    timeSource: taken ? 'photo' : 'upload',\n    timeNote,\n    note,\n    photoHash,\n    latitude,\n    longitude,\n    fileName,\n    photoContainerPath: `${PHOTO_DIR}/${fileName}`,\n    photoDisplayPath: `${PHOTO_DISPLAY_DIR}\\\\${fileName}`,\n  },\n  binary: { photo: binary[key] },\n}];\n"
+      },
+      "name": "Prepare entry",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id FROM food_log\nWHERE photo_hash = $1\n   OR ($2 = 'photo' AND time_source = 'photo' AND eaten_at = $3::timestamptz)\nORDER BY id\nLIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ $json.photoHash }},{{ $json.timeSource }},{{ $json.eatenAt }}"
+        }
+      },
+      "name": "Find duplicate",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        448,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "leftValue": "={{ !!$json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ username: 'Food Log', content: '⚠️ That photo looks like a duplicate of entry #' + $json.id + ', so it was not added again.' }) }}",
+        "options": {}
+      },
+      "name": "Tell Discord: duplicate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        896,
+        -160
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// The database check above dropped the photo from the item; bring it back.\nconst p = $('Prepare entry').first();\nreturn [{ json: p.json, binary: p.binary }];\n"
+      },
+      "name": "Restore photo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "resize",
+        "dataPropertyName": "photo",
+        "width": 1600,
+        "height": 1600,
+        "resizeOption": "onlyIfLarger",
+        "options": {
+          "format": "jpeg",
+          "quality": 85
+        }
+      },
+      "name": "Resize photo",
+      "type": "n8n-nodes-base.editImage",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $json.photoContainerPath }}",
+        "dataPropertyName": "photo",
+        "options": {}
+      },
+      "name": "Save photo",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1344,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "food_log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "eaten_at": "={{ $('Prepare entry').first().json.eatenAt }}",
+            "time_source": "={{ $('Prepare entry').first().json.timeSource }}",
+            "photo_path": "={{ $('Prepare entry').first().json.photoDisplayPath }}",
+            "photo_hash": "={{ $('Prepare entry').first().json.photoHash }}",
+            "user_note": "={{ $('Prepare entry').first().json.note || null }}",
+            "latitude": "={{ $('Prepare entry').first().json.latitude }}",
+            "longitude": "={{ $('Prepare entry').first().json.longitude }}",
+            "status": "pending"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "eaten_at",
+              "displayName": "eaten_at",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "time_source",
+              "displayName": "time_source",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "photo_path",
+              "displayName": "photo_path",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "photo_hash",
+              "displayName": "photo_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "user_note",
+              "displayName": "user_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "latitude",
+              "displayName": "latitude",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "longitude",
+              "displayName": "longitude",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Insert pending row",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1568,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Food - analyse entry"
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      },
+      "name": "Analyse entry",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1792,
+        80
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Food photo form": {
+      "main": [
+        [
+          {
+            "node": "Prepare entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare entry": {
+      "main": [
+        [
+          {
+            "node": "Find duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find duplicate": {
+      "main": [
+        [
+          {
+            "node": "Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Tell Discord: duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Restore photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore photo": {
+      "main": [
+        [
+          {
+            "node": "Resize photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resize photo": {
+      "main": [
+        [
+          {
+            "node": "Save photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save photo": {
+      "main": [
+        [
+          {
+            "node": "Insert pending row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert pending row": {
+      "main": [
+        [
+          {
+            "node": "Analyse entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "tags": []
+}

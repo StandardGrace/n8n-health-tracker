@@ -1,0 +1,208 @@
+{
+  "name": "Weight - log entry",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Weight",
+        "formDescription": "Enter your weight in pounds. The time is taken from when you submit.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Weight (lb)",
+              "fieldType": "number",
+              "requiredField": true,
+              "placeholder": "e.g. 212.4"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Weight form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "3a933c4b-62ba-4bda-af5a-acc5d87d36c2",
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads the weight from the form and checks it's a sensible number.\nconst TZ = 'America/Toronto';\nconst j = $input.first().json;\nconst entry = Object.entries(j).find(([k]) => k.toLowerCase().startsWith('weight'));\nconst raw = entry ? String(entry[1]).trim().replace(',', '.') : '';\nconst lb = Number(raw);\nconst valid = raw !== '' && Number.isFinite(lb) && lb >= 50 && lb <= 600;\nconst rounded = Math.round(lb * 10) / 10;\nreturn [{\n  json: {\n    valid,\n    weight_lb: valid ? rounded : null,\n    kg: valid ? Math.round(rounded * 0.45359237 * 10) / 10 : null,\n    entered: raw,\n    when: DateTime.now().setZone(TZ).toFormat('ccc d LLL, HH:mm'),\n  },\n}];\n"
+      },
+      "name": "Check weight",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Sensible number?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "weight_readings"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "weight_lb": "={{ $json.weight_lb }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "weight_lb",
+              "displayName": "weight_lb",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Save weight",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        672,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "completionTitle": "Saved",
+        "completionMessage": "={{ $('Check weight').first().json.weight_lb }} lb ({{ $('Check weight').first().json.kg }} kg), recorded {{ $('Check weight').first().json.when }}.",
+        "options": {}
+      },
+      "name": "Show saved",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 1,
+      "executeOnce": true,
+      "webhookId": "acaf9c94-db0b-4c7e-b7a3-6fb17fb08569",
+      "position": [
+        896,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "completionTitle": "Not saved",
+        "completionMessage": "={{ '\"' + $json.entered + '\" doesn\\'t look like a weight in pounds (expected 50 to 600). Open the form again to retry.' }}",
+        "options": {}
+      },
+      "name": "Show not saved",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 1,
+      "executeOnce": true,
+      "webhookId": "b899ae1e-64f7-4ff6-9a6a-5f5015e549a3",
+      "position": [
+        672,
+        100
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Weight form": {
+      "main": [
+        [
+          {
+            "node": "Check weight",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check weight": {
+      "main": [
+        [
+          {
+            "node": "Sensible number?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sensible number?": {
+      "main": [
+        [
+          {
+            "node": "Save weight",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Show not saved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save weight": {
+      "main": [
+        [
+          {
+            "node": "Show saved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}

@@ -1,0 +1,12 @@
+{
+  "name": "n8n-health-tracker",
+  "private": true,
+  "description": "Offline tests for the n8n Code-node scripts",
+  "scripts": {
+    "test": "for t in src/*/test.js; do echo \"$t\"; node \"$t\" || exit 1; done",
+    "build": "for g in src/*/gen.py; do python3 \"$g\"; done"
+  },
+  "devDependencies": {
+    "luxon": "^3.5.0"
+  }
+}

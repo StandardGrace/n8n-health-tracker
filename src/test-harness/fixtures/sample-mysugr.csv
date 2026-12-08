@@ -1,0 +1,6 @@
+"Date","Time","Tags","Blood Sugar Measurement (mmol/L)","Insulin Injection Units (Pen)","Basal Injection Units","Insulin Injection Units (pump)","Insulin (Meal)","Insulin (Correction)","Temporary Basal Percentage","Temporary Basal Duration (Minutes)","Meal Carbohydrates (Grams, Factor 1)","Meal Descriptions","Activity Duration (Minutes)","Activity Intensity (1: Cosy, 2: Ordinary, 3: Demanding)","Activity Description","Steps","Note","Location","Blood pressure","Body weight (kg)","HbA1c (Percent)","Ketones","Food type","Medication","Timezone","Latitude","Longitude"
+"Jul 5, 2026","7:43:54 p.m.","","6.1","","","","","","","","","","","","","","","","","","","","","","GMT-04:00","",""
+"Jul 5, 2026","8:02:16 a.m.","Before meal","5.4","","","","","","","","","","","","","","Sample note, ignored","","","","","","","","GMT-04:00","",""
+"Jan 3, 2026","10:46:01 p.m.","","7.2","","","","","","","","","","","","","","","","","","","","","","GMT-05:00","",""
+"Jan 3, 2026","12:00:00 p.m.","","","","","","","","","","","","","","","","Note with no reading","","","","","","","","GMT-05:00","",""
+"Jan 2, 2026","9:15:00 a.m.","After meal","8.4","","","","","","","","","Sandwich, with a comma","","","","","","","","","","","","","GMT-05:00","",""

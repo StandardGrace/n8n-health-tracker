@@ -1,0 +1,183 @@
+{
+  "name": "Food - fix entry",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Fix a food entry",
+        "formDescription": "Describe what it actually was. Your description replaces the entry's note, and the estimate is redone from the saved photo.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Entry",
+              "fieldType": "number",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "What it actually was",
+              "fieldType": "textarea",
+              "requiredField": true,
+              "placeholder": "e.g. shepherd's pie with ketchup"
+            }
+          ]
+        },
+        "options": {
+          "path": "food-fix"
+        }
+      },
+      "name": "Fix form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "25a52d7b-2d79-4d5e-89f5-46ecd7da7af6",
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pulls the entry number and your description out of the fix form.\nconst j = $input.first().json;\nconst find = (start) => {\n  const e = Object.entries(j).find(([k]) => k.toLowerCase().startsWith(start));\n  return e ? e[1] : undefined;\n};\nconst id = parseInt(find('entry'), 10);\nconst text = String(find('what') || '').trim();\nif (!Number.isInteger(id) || id < 1) throw new Error('No valid entry number given.');\nif (!text) throw new Error('No description given.');\nreturn [{ json: { id, text } }];\n"
+      },
+      "name": "Read fix",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "food_log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $json.id }}",
+            "user_note": "={{ $json.text }}",
+            "description_source": "user",
+            "status": "pending"
+          },
+          "matchingColumns": [
+            "id"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "user_note",
+              "displayName": "user_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "description_source",
+              "displayName": "description_source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Update entry",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Food - analyse entry"
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      },
+      "name": "Re-analyse entry",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        672,
+        0
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Fix form": {
+      "main": [
+        [
+          {
+            "node": "Read fix",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read fix": {
+      "main": [
+        [
+          {
+            "node": "Update entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update entry": {
+      "main": [
+        [
+          {
+            "node": "Re-analyse entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}

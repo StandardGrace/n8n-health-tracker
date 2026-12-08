@@ -1,0 +1,22 @@
+# The health database: its own Postgres container, separate from n8n's.
+# Put HEALTH_DB_PASSWORD in a .env file beside this one (see .env.example).
+services:
+  health-db:
+    image: postgres:18
+    container_name: health-db
+    restart: always
+    stop_grace_period: 1m          # give Postgres time to shut down cleanly
+    environment:
+      POSTGRES_USER: health
+      POSTGRES_DB: health
+      POSTGRES_PASSWORD: ${HEALTH_DB_PASSWORD}
+    volumes:
+      # Postgres 18 keeps its data under /var/lib/postgresql (not .../data as in older versions)
+      - /path/to/health-db:/var/lib/postgresql
+    ports:
+      - "5433:5432"                # 5433 on the host, so it can't clash with another Postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U health -d health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5

@@ -1,0 +1,226 @@
+# Technical Design
+
+This document covers how the tracker is put together, what each workflow does and writes, the patterns that keep it running without supervision, and the decisions (and bugs) that shaped it. For the overview, setup steps and the story behind the project, see the [README](../README.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Phone["Phone or PC"]
+    F1[Food photo form]
+    F2[BP photo form]
+    F3[Glucose CSV form]
+    F4[Weight form]
+  end
+  subgraph n8n["n8n (homelab)"]
+    FU[Food - photo to log]
+    FA[Food - analyse entry]
+    FF[Food - fix entry]
+    BU[BP - photo to Readings]
+    BA[BP - analyse reading]
+    BF[BP - fix reading]
+    G[Glucose - import mySugr CSV]
+    W[Weight - log entry]
+  end
+  P[(Photo folders<br/>NAS share)]
+  DB[(Postgres<br/>health-db)]
+  O[Ollama<br/>qwen3-vl:8b-instruct]
+  DC[Discord]
+  DV[DBeaver<br/>queries and reports]
+
+  F1 --> FU --> FA
+  F2 --> BU --> BA
+  F3 --> G
+  F4 --> W
+  FU & BU --> P
+  FA & BA -.-> O
+  FU & FA & FF & BU & BA & BF & G & W --> DB
+  FA & BA & BF & G --> DC
+  DC -- fix link --> FF & BF
+  FF --> FA
+  DB --> DV
+```
+
+Food and blood pressure each use three workflows:
+
+- an **upload** workflow behind the form: it saves the photo and a *pending* row, hands the row's ID to the analyse workflow, and finishes, so the form closes straight away
+- an **analyse** workflow: it reads the photo with the vision model, saves the result over the pending row, and posts it to Discord
+- a **fix** workflow behind the link in each Discord message
+
+Glucose and weight have no photos and no model, so each is a single workflow.
+
+The database lives in its own Postgres container, separate from n8n's own database, and holds only raw readings. Daily blood pressure averages and categories are worked out by a view and a SQL function when they're asked for.
+
+## The workflows
+
+### Food - photo to log (`workflows/food-photo-to-log.json`)
+
+1. **Food photo form:** one photo, plus an optional note.
+2. **Prepare entry:**
+   - reads the photo's EXIF "date taken" (with its time-zone offset, if the camera wrote one). With no date, the upload time is used and the entry says so.
+   - reads the GPS position, if the photo has one
+   - fingerprints the file (cyrb53, a fast 53-bit hash) for duplicate checks
+   - names the saved file after the time it was taken, like `2026-12-08_123000_ab12.jpg`
+3. **Find duplicate:** an earlier entry with the same fingerprint, or with the same photo time to the second. A duplicate gets a Discord message and goes no further.
+4. **Resize photo:** at most 1600 px on the long side, JPEG quality 85. **Save photo** writes it to the food-log `photos` folder.
+5. **Insert pending row:** time, time source, photo path, fingerprint, location and note, with status `pending`.
+6. **Analyse entry:** starts the analyse workflow without waiting for it.
+
+### Food - analyse entry (`workflows/food-analyse-entry.json`)
+
+1. **Load entry** and **Read photo.** A missing photo isn't fatal; the estimate is made from the note and defaults alone, and flagged.
+2. **Read defaults:** `food-log/defaults.txt`, if it exists.
+3. **Build Ollama request.** The prompt sets the order of trust:
+   1. the note, which decides *what* the food is
+   2. what the photo clearly shows (an extra item, restaurant packaging)
+   3. the defaults, for what a photo can't show
+   4. the model's judgement, for portions
+
+   If a home location is set, a **WHERE** line says whether the photo was taken at home or how far away. Away from home, home-made defaults (bagels, breakfast sandwich) don't apply, but drinks in my own mug still do. The model must answer in a fixed JSON shape: a name, a type (meal, snack or drink), whether it saw food at all, its confidence, and a list of items, each with a portion and nine nutrients.
+4. **Ask Ollama:** temperature 0, with a 5-minute timeout.
+5. **Parse & check:**
+   - adds up each nutrient across the items, in code, and rounds it
+   - marks the entry `failed` if there was no usable answer, `check` if something looks off, otherwise `ok`
+   - "Something looks off" means: low confidence, no items, an item with no carb estimate, more than 300 g of carbs or 3000 kcal, no entry type, or "no food seen" when there's no note to say what it was
+   - builds the Discord message: name, type, carbs (and net carbs), the other nutrients, the item list, any reason to check, and the fix link
+6. **Save results** over the pending row, and **Send to Discord**. An entry re-analysed after a fix is labelled "Updated entry".
+
+### Food - fix entry (`workflows/food-fix-entry.json`)
+
+The fix link opens a form with the entry number filled in. Typing what it actually was saves that as the note and re-runs the analyse workflow, so the new estimate arrives in Discord like the first one did.
+
+### BP - photo to Readings (`workflows/bp-photo-to-readings.json`)
+
+1. **BP photo form:** one or more photos, one reading each.
+2. **Normalize upload:** splits the upload into one item per photo, reads each photo's EXIF time (falling back to the upload time, noted on the reading), fingerprints it, and sorts the photos oldest first.
+3. **Load existing readings** and **Sort uploads** mark duplicates: the same file as an earlier reading, the same photo time to the second, or the same photo twice in one upload. Readings timed by upload are only matched by fingerprint, since two different readings can share an upload time.
+4. **Compress photo:** JPEG quality 90, at most 1600 px. It has to be JPEG: this saved copy is what the model reads (see the bug table).
+5. **Insert pending reading,** then **Analyse reading,** once per photo, without waiting.
+
+### BP - analyse reading (`workflows/bp-analyse-reading.json`)
+
+1. **Load reading,** **Read photo,** **Encode image.**
+2. **Build Ollama request:** the prompt I tuned against my monitor, unchanged from the original workflow. It asks for the top, middle and bottom numbers on the display and whether they're readable.
+3. **Parse reading:**
+   - `ok` if all three numbers are in range: systolic 60–279, diastolic 40–200, pulse 40–180
+   - `check` if any number is missing or out of range, or the model says the display is hard to read
+   - `failed` if the photo couldn't be loaded or there was no usable answer
+   - adds the category (WHO/ISH bands, the same as `bp_category()` in the database) and a fix link with the numbers already filled in
+4. **Save results,** then post to Discord with the photo attached (or without it, if it couldn't be read back).
+
+### BP - fix reading (`workflows/bp-fix-reading.json`)
+
+The fix form shows the reading number and the model's three numbers, ready to correct. **Apply fix** saves the corrected numbers as `ok` (or `check` if they still don't make sense) and replaces the model's notes with "Corrected by hand (model read …)". Notes about the reading's *time*, like "used upload time", are kept, because a fix doesn't change when the reading was taken.
+
+### Glucose - import mySugr CSV (`workflows/glucose-import-mysugr.json`)
+
+1. **Read CSV:** a small built-in CSV reader (quoted fields with commas in them are common in the export).
+   - keeps only rows with a blood sugar value, using the Date, Time, Blood Sugar Measurement (mmol/L) and Timezone columns
+   - reads mySugr's "7:43:54 p.m." times and its "GMT-04:00" zones, so summer and winter readings get the right UTC time
+   - refuses a file that isn't a mySugr export
+2. **Find new readings:** compares against every saved timestamp.
+3. **Save new readings,** with *skip on conflict* as a second guard against duplicates.
+4. **Build summary:** readings in the file, how many were new, the date range, and any rows it couldn't read. Posted to Discord.
+
+### Weight - log entry (`workflows/weight-log-entry.json`)
+
+One number in pounds. **Check weight** accepts a comma or a point as the decimal and refuses anything outside 50–600 lb (a typo like "2124" or "21"). The confirmation page shows the weight in pounds and kilograms and the time it was recorded.
+
+### BP - one-time migration from Sheets (`workflows/one-time/bp-migrate-from-sheets.json`)
+
+Copies my old Google Sheet of readings into `bp_readings`. It first counts the rows in the table and stops if there are any, so it can't import everything twice. It needs a Google service account credential, and the sheet's URL in place of `YOUR_SHEET_ID`.
+
+## What gets written
+
+| Table / view | What | Written by |
+|---|---|---|
+| `food_log` | One row per photo: time and where it came from, photo path and fingerprint, GPS position, note, the model's items and totals, status and reason, model name | Food upload (pending row), analyse (results), fix (note) |
+| `bp_readings` | One row per photo: time and source, systolic, diastolic, pulse, status, notes, photo path and fingerprint, original file name, model name | BP upload, analyse, fix; one-time migration |
+| `glucose_readings` | Time and mmol/L; the time is unique | Glucose import |
+| `weight_readings` | Time and pounds | Weight form |
+| `bp_category(sys, dia)` | WHO/ISH category; the higher of the two bands wins | (function) |
+| `bp_daily` (view) | Per day: average systolic, diastolic and pulse, category, readings used, a flag and a note | (calculated on demand) |
+
+`bp_daily` follows the rules of my old spreadsheet. With three or more readings in a day, the first is dropped and the rest are averaged. With fewer, all are averaged and the day is flagged. Only `ok` readings count, and a day where a `check` reading was left out is flagged too. Days are split in local time (`America/Toronto` in the schema; change it to yours).
+
+Statuses are the same in both photo tables:
+
+| Status | Meaning |
+|---|---|
+| `pending` | Saved, waiting for the model |
+| `ok` | Read and passed every check |
+| `check` | Saved, but something needs a look (the reason is stored) |
+| `failed` | No usable answer; the photo is kept so it can be fixed |
+
+## Patterns for running unattended
+
+- **Upload and go.** The form workflow does only fast, local work: save the photo, save a pending row, start the analysis. The slow model call happens in another workflow, so the form never waits on it.
+- **Pending row first.** The row exists before the model is asked. If the model, Discord or n8n fails partway through, the photo and the entry are still there.
+- **Make ignoring harmless.** Nothing waits for my reply. A result I never look at stays as it is, flagged if it needs it, and the fix link in Discord is there if I want it.
+- **Flag, don't discard.** A doubtful reading is saved with status `check` and the reason, never dropped. Daily averages leave out `check` readings and say so.
+- **Times from the photo.** EXIF time first, upload time as a labelled fallback, and the source is stored on every row. Uploading a day's photos in the evening logs them at the right times.
+- **Two layers against duplicates.** Fingerprint and photo time for photos; a unique timestamp plus "skip what's already there" for glucose.
+- **The model chooses, code counts.** The model lists items and their nutrients; adding them up, rounding and range checks happen in code, where they can be tested.
+- **Settings at the top.** Every Code node that has something to change (addresses, folders, time zone, home location) has a marked settings block at the top.
+
+## Decision log
+
+1. **Photo-only capture.** Every alternative (apps, a home-made phone app, emailing myself, typing notes) added steps I knew I'd stop doing. Photos are what I already take. A note is optional, for what a photo can't show.
+2. **A database, not a spreadsheet.** Photos and four kinds of readings outgrew a Google Sheet. A database can be queried directly, which I also wanted for SQL practice. A CSV export from DBeaver is still there if I need one.
+3. **Postgres, in its own container.** n8n has a built-in Postgres node, so no extra software was needed. Keeping it separate from n8n's own database means either can be upgraded, restored or moved without touching the other.
+4. **Raw data in, derived data on query.** Averages, categories and kilograms are calculated by views and functions, so a corrected reading fixes every average that uses it, and a rule change needs no data migration. This replaced my old nightly job that wrote averages into the sheet.
+5. **Upload and go, with results in Discord.** The form closes on upload, and results arrive in a channel I already watch. For blood pressure this replaced a review page. Instead of checking each reading before it's saved, I can check any of them afterwards, with the photo in front of me.
+6. **A fix link in every message.** A wrong guess costs a few seconds to correct. The BP link comes with the model's numbers filled in, so a fix is usually one changed number.
+7. **Three workflows per photo log.** Upload, analyse and fix, the same split as in my recipe system. The analyse workflow is shared, so a fixed entry is re-estimated exactly the way a new one is.
+8. **My note outranks the model.** When I say what something is, the model's own identification doesn't matter. It still adds what it can plainly see, like bacon I didn't mention.
+9. **A defaults file outside the workflow.** How I take my coffee changes more often than the workflow should. A plain text file in the photo folder can be edited from my PC, and the next entry picks it up.
+10. **Home or away from GPS, worked out locally.** Distance from home is calculated in the workflow, and only "at home" or "about 12 km away" goes into the prompt. Coordinates never leave the server. Away from home, home-made defaults don't apply.
+11. **One photo, one entry.** Food is one photo per upload, so an entry always maps to one photo. Blood pressure takes several at once, since a session is usually three readings.
+12. **JPEG to the model.** Ollama can't open WebP. The saved photo is what the model reads, so it's always JPEG.
+13. **The BP prompt carried over unchanged.** It was tuned against my monitor over time. When behaviour is being replicated, it's copied and checked against the original, not rewritten.
+14. **Glucose: unique timestamps and skip what exists.** mySugr exports overlap, so importing any range must be safe. The import skips saved readings, and the database refuses a second reading at the same moment anyway. Only the time and the value are used.
+15. **Weight in pounds.** It's what my scale shows. Kilograms are shown on the confirmation page and can be calculated in any query.
+16. **Local AI only.** Photos of my meals and my health readings stay at home, there's no cost per photo, and the GPU was already there. One vision model (`qwen3-vl:8b-instruct`) handles both food and the BP display.
+17. **Built from source files.** Each workflow is generated by a Python script from one JavaScript file per Code node, the same as my recipe system. That keeps the code readable, diffable and testable outside n8n.
+
+## Bugs found along the way
+
+| What happened | Cause | Fix |
+|---|---|---|
+| Every BP reading failed with "Failed to load image" | A new version compressed photos to WebP *before* the model read them; Ollama can't open WebP | Compress to JPEG instead (decision 12) |
+| The same shepherd's pie logged twice | No duplicate check in the first version | Fingerprint and photo-time checks before anything is saved |
+| A drink I'd described was flagged "no food seen" | The model's "is this food?" answer was trusted even with a note | The flag only applies when there's no note |
+| Changes to a workflow didn't take effect | n8n 2.x keeps saved changes as a draft; forms run the published version | Publish after every change |
+| GPS positions weren't being saved | The updated workflow was saved but not published | Same as above |
+| Discord rejected the message body as invalid JSON | A leading `=` pasted into a field already in expression mode | Expression-mode fields take `{{ }}` without the `=` |
+| "column photo_hash does not exist" on upload | The new version's columns weren't added to the existing table | `ALTER TABLE`; `sql/schema.sql` now has every column |
+| A BP fix kept only part of the reading's time note | The notes were split on ";" and only one piece was kept | Keep every note about the time, whole |
+
+## Repository layout
+
+```
+workflows/            Ready-to-import n8n workflow files
+  one-time/           The Google Sheets migration, used once
+src/<workflow>/       One .js file per Code node, gen.py to build the workflow, test.js offline tests
+src/lib/n8n.py        Shared helpers for the build scripts, and the Discord/Sheet placeholders
+src/test-harness/     A tiny emulator for n8n Code nodes, and sample files for the tests
+sql/schema.sql        Tables, the bp_category() function and the bp_daily view
+docker/               The health-db container, and the photo volumes to add to n8n
+scripts/              Nightly database backup
+examples/defaults.txt An example defaults file for the food log
+docs/                 This document
+```
+
+### Building and testing
+
+```bash
+npm install           # once: installs Luxon for the tests
+npm test              # runs every workflow's tests
+npm run build         # regenerates every file in workflows/
+
+cd src/food-analyse-entry
+python3 gen.py        # rebuilds one workflow
+node test.js          # tests one workflow
+```
+
+The tests run the real Code-node files against sample inputs: made-up photos (one carries the GPS position of Parliament Hill in Ottawa), a sample mySugr export, and model answers including broken ones. They cover the decision logic: EXIF and GPS reading, duplicate detection, the order of trust and the home/away line, totals and flags, BP ranges and fix links, time zones in the glucose import, and weight checks. Talking to Postgres, Ollama and Discord is tested by running the workflows in n8n.

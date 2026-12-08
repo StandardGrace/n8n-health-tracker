@@ -1,0 +1,65 @@
+const assert = require('node:assert');
+const { runCode, test, done } = require('../test-harness/run');
+
+const row = { id: 7, eaten_at: '2026-12-08T17:30:00.000Z', time_source: 'photo', user_note: null, food_name: null, imageBase64: 'x' };
+const answer = (obj) => ({ message: { content: JSON.stringify(obj) } });
+const sandwich = {
+  food_name: 'turkey sandwich and chips', entry_type: 'meal', is_food: true, confidence: 'medium',
+  items: [
+    { name: 'turkey sandwich', portion: '1 sandwich', grams: 200, calories_kcal: 400, carbs_g: 35.24, fibre_g: 4, sugars_g: 5, protein_g: 25, fat_g: 15, sat_fat_g: 3, cholesterol_mg: 50, sodium_mg: 900 },
+    { name: 'chips', portion: 'small bag', grams: 28, calories_kcal: 150, carbs_g: 15, fibre_g: 1, sugars_g: 0, protein_g: 2, fat_g: 10, sat_fat_g: 1, cholesterol_mg: 0, sodium_mg: 170 },
+  ],
+};
+const parse = (resp, r = row) => runCode('food-analyse-entry/parse_and_check.js', {
+  input: [{ json: resp }], nodes: { 'Encode image': [{ json: r }], 'Build Ollama request': [{ json: { model: 'test-model' } }] },
+});
+
+test('adds up totals from the items, rounded', async () => {
+  const [o] = await parse(answer(sandwich));
+  assert.strictEqual(o.json.status, 'ok');
+  assert.strictEqual(o.json.carbs_g, 50.2);
+  assert.strictEqual(o.json.calories_kcal, 550);
+  assert.strictEqual(o.json.description_source, 'model');
+  assert.match(o.json.discordText, /Carbs \*\*50\.2 g\*\* \(net 45\.2 g\)/);
+  assert.match(o.json.discordText, /food-fix\?Entry=7/);
+});
+
+test('no model answer is saved as failed, with the reason', async () => {
+  const [o] = await parse({ error: { message: 'timeout' } });
+  assert.strictEqual(o.json.status, 'failed');
+  assert.match(o.json.check_reason, /timeout/);
+  assert.strictEqual(o.json.carbs_g, null);
+});
+
+test('flags "no food seen" without a note, but not when the note describes it', async () => {
+  const drink = { ...sandwich, is_food: false };
+  const [a] = await parse(answer(drink));
+  assert.strictEqual(a.json.status, 'check');
+  const [b] = await parse(answer(drink), { ...row, user_note: 'sugar-free chocolate milk' });
+  assert.strictEqual(b.json.status, 'ok');
+  assert.strictEqual(b.json.description_source, 'user');
+});
+
+test('a re-run after a fix is labelled as an update', async () => {
+  const [o] = await parse(answer(sandwich), { ...row, food_name: 'lasagna' });
+  assert.match(o.json.discordText, /Updated entry #7/);
+});
+
+const build = (lat, lon, home) => runCode('food-analyse-entry/build_request.js', {
+  input: [{ json: {}, binary: null }],
+  nodes: { 'Encode image': [{ json: { user_note: '', imageBase64: 'x', latitude: lat, longitude: lon } }] },
+  replace: home ? { 'const HOME_LAT = null;': 'const HOME_LAT = 45.4236;', 'const HOME_LON = null;': 'const HOME_LON = -75.7009;' } : {},
+});
+const whereLine = (out) => out[0].json.body.messages[0].content.split('\n').find((l) => l.startsWith('WHERE')) || null;
+
+test('tells the model "at home" or "away" from the GPS position', async () => {
+  assert.match(whereLine(await build(45.4237, -75.7010, true)), /taken at home/);
+  assert.match(whereLine(await build(45.5017, -73.5673, true)), /away from home \(about 1\d\d\.\d km/);
+});
+
+test('no WHERE line without a location, or with the home check switched off', async () => {
+  assert.strictEqual(whereLine(await build(null, null, true)), null);
+  assert.strictEqual(whereLine(await build(45.4237, -75.7010, false)), null);
+});
+
+done();

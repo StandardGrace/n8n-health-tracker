@@ -1,0 +1,264 @@
+{
+  "name": "BP - fix reading",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Fix a blood pressure reading",
+        "formDescription": "Check the numbers against the photo in Discord and correct any that are wrong.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Reading",
+              "fieldType": "number",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Systolic",
+              "fieldType": "number",
+              "requiredField": true,
+              "placeholder": "top number"
+            },
+            {
+              "fieldLabel": "Diastolic",
+              "fieldType": "number",
+              "requiredField": true,
+              "placeholder": "middle number"
+            },
+            {
+              "fieldLabel": "Pulse",
+              "fieldType": "number",
+              "requiredField": true,
+              "placeholder": "bottom number"
+            }
+          ]
+        },
+        "options": {
+          "path": "bp-fix"
+        }
+      },
+      "name": "Fix form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "b27a926c-7a66-4415-b5fd-b8f010941ba6",
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pulls the reading number and the three corrected numbers out of the fix form.\nconst j = $input.first().json;\nconst find = (start) => {\n  const e = Object.entries(j).find(([k]) => k.toLowerCase().startsWith(start));\n  return e ? e[1] : undefined;\n};\nconst toInt = (v) => (v !== null && v !== undefined && String(v).trim() !== '' && Number.isInteger(Number(v)) ? Number(v) : null);\nconst id = toInt(find('reading'));\nif (!id || id < 1) throw new Error('No valid reading number given.');\nreturn [{ json: { id, systolic: toInt(find('systolic')), diastolic: toInt(find('diastolic')), pulse: toInt(find('pulse')) } }];\n"
+      },
+      "name": "Read fix",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM bp_readings WHERE id = $1;",
+        "options": {
+          "queryReplacement": "={{ $json.id }}"
+        }
+      },
+      "name": "Load reading",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        448,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Checks the corrected numbers and builds the update plus a Discord confirmation.\nconst TZ = 'America/Toronto';\n// WHO/ISH classification. When systolic and diastolic fall in different\n// bands, the higher band wins. (The database has the same rule as bp_category().)\nfunction whoCategory(sys, dia) {\n  const names = ['Optimal', 'Normal', 'High normal',\n    'Mild hypertension', 'Moderate hypertension', 'Severe hypertension'];\n  const sysBand = sys < 120 ? 0 : sys < 130 ? 1 : sys < 140 ? 2 : sys < 160 ? 3 : sys < 180 ? 4 : 5;\n  const diaBand = dia < 80 ? 0 : dia < 85 ? 1 : dia < 90 ? 2 : dia < 100 ? 3 : dia < 110 ? 4 : 5;\n  return names[Math.max(sysBand, diaBand)];\n}\n// The UA-651's own measurement limits.\nfunction rangeProblems(sys, dia, pul) {\n  const p = [];\n  if (sys === null || sys < 60 || sys > 279) p.push('Systolic missing or out of range');\n  if (dia === null || dia < 40 || dia > 200) p.push('Diastolic missing or out of range');\n  if (pul === null || pul < 40 || pul > 180) p.push('Pulse missing or out of range');\n  if (sys !== null && dia !== null && sys <= dia) p.push('Systolic is not higher than diastolic');\n  return p;\n}\n\nconst fix = $('Read fix').first().json;\nconst row = $input.first().json;\nif (!row || !row.id) throw new Error(`Reading #${fix.id} was not found.`);\n\nconst { systolic: sys, diastolic: dia, pulse: pul } = fix;\nconst problems = rangeProblems(sys, dia, pul);\nconst status = problems.length ? 'check' : 'ok';\n\nconst was = `${row.systolic ?? '?'}/${row.diastolic ?? '?'}, pulse ${row.pulse ?? '?'}`;\n// Earlier notes from the model are about a reading that's now been replaced, so\n// keep only the upload time note and record the correction.\nconst timeNote = String(row.notes || '').split('; ').filter((n) => /photo date|no date in photo|upload time|camera clock/i.test(n));\nconst notes = [...problems, `Corrected by hand (model read ${was})`, ...timeNote].join('; ');\n\nlet taken = DateTime.fromISO(String(row.taken_at));\nif (!taken.isValid) taken = DateTime.fromJSDate(new Date(row.taken_at));\nconst timeLabel = taken.setZone(TZ).toFormat('ccc d LLL, HH:mm');\nconst discordText = status === 'ok'\n  ? `✅ Reading #${row.id} · ${timeLabel} corrected\\n**${sys}/${dia}** · pulse ${pul} · ${whoCategory(sys, dia)}\\n(was ${was})`\n  : `⚠️ Reading #${row.id} · ${timeLabel} saved but still needs checking: ${problems.join('; ')}`;\n\nreturn [{ json: { id: row.id, systolic: sys, diastolic: dia, pulse: pul, status, notes, discordText } }];\n"
+      },
+      "name": "Apply fix",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "bp_readings"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "id": "={{ $json.id }}",
+            "systolic": "={{ $json.systolic }}",
+            "diastolic": "={{ $json.diastolic }}",
+            "pulse": "={{ $json.pulse }}",
+            "status": "={{ $json.status }}",
+            "notes": "={{ $json.notes }}"
+          },
+          "matchingColumns": [
+            "id"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "systolic",
+              "displayName": "systolic",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "diastolic",
+              "displayName": "diastolic",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pulse",
+              "displayName": "pulse",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Update reading",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        896,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ username: 'BP Log', content: $('Apply fix').first().json.discordText }) }}",
+        "options": {}
+      },
+      "name": "Send to Discord",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Fix form": {
+      "main": [
+        [
+          {
+            "node": "Read fix",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read fix": {
+      "main": [
+        [
+          {
+            "node": "Load reading",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load reading": {
+      "main": [
+        [
+          {
+            "node": "Apply fix",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply fix": {
+      "main": [
+        [
+          {
+            "node": "Update reading",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update reading": {
+      "main": [
+        [
+          {
+            "node": "Send to Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}

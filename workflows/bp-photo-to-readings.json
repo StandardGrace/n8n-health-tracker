@@ -1,0 +1,381 @@
+{
+  "name": "BP - photo to Readings",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Blood Pressure Reading",
+        "formDescription": "Pick one or more photos (one per reading). You're done once they upload; the readings arrive in Discord, each with a link to fix it.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Photos",
+              "fieldType": "file",
+              "acceptFileTypes": ".jpg,.jpeg,.png",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "BP photo form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "370cbdcb-8c40-481f-8167-922a7d86403a",
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Splits the upload into one item per photo, works out when each reading was\n// taken (EXIF \"date taken\", or the upload time), and fingerprints each file\n// so duplicates can be caught.\n\n// ===== Settings you may want to change =====\nconst TZ = 'America/Toronto';\nconst PHOTO_DIR = '/home/node/.n8n-files/bp-photos';                // the folder as n8n sees it\nconst PHOTO_DISPLAY_DIR = '\\\\\\\\your-nas\\\\health\\\\bp-images';     // the same folder from your PC\n// ===========================================\n\n// ---- Minimal EXIF reader (JPEG only, no extra libraries needed) ----\n// Returns { date: {value, offset} | null, lat, lon } or null if the photo has no EXIF.\nfunction readExif(buf) {\n  if (!buf || buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8) return null; // not a JPEG\n  let pos = 2;\n  while (pos + 4 <= buf.length) {\n    if (buf[pos] !== 0xFF) return null;\n    const marker = buf[pos + 1];\n    if (marker === 0xDA || marker === 0xD9) return null; // reached image data\n    const len = buf.readUInt16BE(pos + 2);\n    if (marker === 0xE1 && buf.toString('latin1', pos + 4, pos + 10) === 'Exif\\0\\0') {\n      return parseTiff(buf, pos + 10, Math.min(pos + 2 + len, buf.length));\n    }\n    pos += 2 + len;\n  }\n  return null;\n}\n\nfunction parseTiff(buf, start, end) {\n  const order = buf.toString('latin1', start, start + 2);\n  const le = order === 'II';\n  if (!le && order !== 'MM') return null;\n  const u16 = (o) => (le ? buf.readUInt16LE(o) : buf.readUInt16BE(o));\n  const u32 = (o) => (le ? buf.readUInt32LE(o) : buf.readUInt32BE(o));\n  const inRange = (o, n) => o >= start && o + n <= end;\n\n  function readIfd(offset) {\n    const tags = {};\n    const at = start + offset;\n    if (!inRange(at, 2)) return tags;\n    const count = u16(at);\n    for (let i = 0; i < count; i++) {\n      const e = at + 2 + i * 12;\n      if (!inRange(e, 12)) break;\n      const tag = u16(e);\n      const type = u16(e + 2);\n      const n = u32(e + 4);\n      if (type === 2) { // text\n        const vo = n <= 4 ? e + 8 : start + u32(e + 8);\n        if (inRange(vo, n)) tags[tag] = buf.toString('latin1', vo, vo + n).replace(/\\0+$/, '').trim();\n      } else if (type === 4 || type === 13) { // pointer / long\n        tags[tag] = u32(e + 8);\n      } else if (type === 5) { // rational(s): used for GPS degrees / minutes / seconds\n        const vo = start + u32(e + 8);\n        if (inRange(vo, n * 8)) {\n          const vals = [];\n          for (let k = 0; k < n; k++) {\n            const den = u32(vo + k * 8 + 4);\n            vals.push(den ? u32(vo + k * 8) / den : 0);\n          }\n          tags[tag] = vals;\n        }\n      }\n    }\n    return tags;\n  }\n\n  if (!inRange(start, 8)) return null;\n  const ifd0 = readIfd(u32(start + 4));\n  const exif = ifd0[0x8769] ? readIfd(ifd0[0x8769]) : {};\n  const value = exif[0x9003] || exif[0x9004] || ifd0[0x0132]; // DateTimeOriginal, Digitized, DateTime\n  const date = value ? { value, offset: exif[0x9011] || exif[0x9010] || null } : null; // offset e.g. \"-05:00\"\n\n  // GPS: 1 = N/S, 2 = latitude, 3 = E/W, 4 = longitude\n  let lat = null;\n  let lon = null;\n  const gps = ifd0[0x8825] ? readIfd(ifd0[0x8825]) : {};\n  const toDeg = (v) => (Array.isArray(v) && v.length >= 3 ? v[0] + v[1] / 60 + v[2] / 3600 : null);\n  const la = toDeg(gps[2]);\n  const lo = toDeg(gps[4]);\n  if (la !== null && lo !== null && !(la === 0 && lo === 0)) {\n    lat = Math.round((String(gps[1]).toUpperCase() === 'S' ? -la : la) * 1e6) / 1e6;\n    lon = Math.round((String(gps[3]).toUpperCase() === 'W' ? -lo : lo) * 1e6) / 1e6;\n  }\n  return { date, lat, lon };\n}\n// ---------------------------------------------------------------------\n\nfunction fingerprint(buf) {\n  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;\n  for (let i = 0; i < buf.length; i++) {\n    const ch = buf[i];\n    h1 = Math.imul(h1 ^ ch, 2654435761);\n    h2 = Math.imul(h2 ^ ch, 1597334677);\n  }\n  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);\n  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);\n  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n  return `${buf.length}-${(4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, '0')}`;\n}\n\nconst uploaded = DateTime.now().setZone(TZ).startOf('second');\nconst out = [];\nconst items = $input.all();\nfor (let itemIndex = 0; itemIndex < items.length; itemIndex++) {\n  const binary = items[itemIndex].binary || {};\n  for (const key of Object.keys(binary)) {\n    const buf = await this.helpers.getBinaryDataBuffer(itemIndex, key);\n    let taken = null;\n    let timeNote = '';\n    try {\n      const exif = readExif(buf);\n      if (exif && exif.date) {\n        const zone = /^[+-]\\d{2}:\\d{2}$/.test(exif.date.offset || '') ? `UTC${exif.date.offset}` : TZ;\n        const dt = DateTime.fromFormat(exif.date.value, 'yyyy:MM:dd HH:mm:ss', { zone });\n        if (!dt.isValid) timeNote = 'Photo date unreadable; used upload time';\n        else if (dt > uploaded.plus({ minutes: 10 })) timeNote = 'Photo date is in the future (camera clock?); used upload time';\n        else taken = dt.setZone(TZ);\n      } else {\n        timeNote = 'No date in photo; used upload time';\n      }\n    } catch (e) {\n      timeNote = 'Could not read photo date; used upload time';\n    }\n    const when = taken || uploaded;\n    const rand = Math.random().toString(36).slice(2, 6);\n    const fileName = `${when.toFormat('yyyy-MM-dd_HHmmss')}_${rand}.jpg`;\n    out.push({\n      json: {\n        takenAt: when.toISO({ suppressMilliseconds: true }),\n        timeSource: taken ? 'photo' : 'upload',\n        timeNote,\n        photoHash: fingerprint(buf),\n        originalName: binary[key].fileName || '',\n        photoContainerPath: `${PHOTO_DIR}/${fileName}`,\n        photoDisplayPath: `${PHOTO_DISPLAY_DIR}\\\\${fileName}`,\n      },\n      binary: { photo: binary[key] },\n    });\n  }\n}\nif (!out.length) throw new Error('No photo was uploaded.');\n// Oldest first, so readings are numbered in the order they were taken.\nout.sort((a, b) => a.json.takenAt.localeCompare(b.json.takenAt));\nreturn out;\n"
+      },
+      "name": "Normalize upload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, taken_at, time_source, photo_hash FROM bp_readings;",
+        "options": {}
+      },
+      "name": "Load existing readings",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        448,
+        0
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Marks each photo as new or a duplicate: the same file as an earlier reading,\n// the same \"date taken\" to the second, or the same photo twice in this upload.\nconst existing = $('Load existing readings').all().map((i) => i.json).filter((r) => r && r.id);\nconst seen = new Set();\nreturn $('Normalize upload').all().map((u) => {\n  const j = u.json;\n  let duplicateOf = null;\n  const match = existing.find((r) =>\n    (r.photo_hash && r.photo_hash === j.photoHash) ||\n    (j.timeSource === 'photo' && r.time_source === 'photo' && Date.parse(r.taken_at) === Date.parse(j.takenAt)));\n  if (match) duplicateOf = `reading #${match.id}`;\n  else if (seen.has(j.photoHash)) duplicateOf = 'another photo in this same upload';\n  seen.add(j.photoHash);\n  return { json: { ...j, duplicateOf }, binary: u.binary };\n});\n"
+      },
+      "name": "Sort uploads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "leftValue": "={{ !!$json.duplicateOf }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        896,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ username: 'BP Log', content: '⚠️ A photo (' + ($json.originalName || 'unnamed') + ') looks like a duplicate of ' + $json.duplicateOf + ', so it was not added again.' }) }}",
+        "options": {}
+      },
+      "name": "Tell Discord: duplicate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        -160
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "resize",
+        "dataPropertyName": "photo",
+        "width": 1600,
+        "height": 1600,
+        "resizeOption": "onlyIfLarger",
+        "options": {
+          "format": "jpeg",
+          "quality": 90
+        }
+      },
+      "name": "Compress photo",
+      "type": "n8n-nodes-base.editImage",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Sort uploads').item.json.photoContainerPath }}",
+        "dataPropertyName": "photo",
+        "options": {}
+      },
+      "name": "Save photo",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1344,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "bp_readings"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "taken_at": "={{ $('Sort uploads').item.json.takenAt }}",
+            "time_source": "={{ $('Sort uploads').item.json.timeSource }}",
+            "status": "pending",
+            "notes": "={{ $('Sort uploads').item.json.timeNote || null }}",
+            "photo_path": "={{ $('Sort uploads').item.json.photoDisplayPath }}",
+            "photo_hash": "={{ $('Sort uploads').item.json.photoHash }}",
+            "original_name": "={{ $('Sort uploads').item.json.originalName || null }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "taken_at",
+              "displayName": "taken_at",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "time_source",
+              "displayName": "time_source",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "photo_path",
+              "displayName": "photo_path",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "photo_hash",
+              "displayName": "photo_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "original_name",
+              "displayName": "original_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Insert pending reading",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1568,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "BP - analyse reading"
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        },
+        "mode": "each"
+      },
+      "name": "Analyse reading",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1792,
+        80
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "BP photo form": {
+      "main": [
+        [
+          {
+            "node": "Normalize upload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize upload": {
+      "main": [
+        [
+          {
+            "node": "Load existing readings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load existing readings": {
+      "main": [
+        [
+          {
+            "node": "Sort uploads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sort uploads": {
+      "main": [
+        [
+          {
+            "node": "Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Tell Discord: duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compress photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compress photo": {
+      "main": [
+        [
+          {
+            "node": "Save photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save photo": {
+      "main": [
+        [
+          {
+            "node": "Insert pending reading",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert pending reading": {
+      "main": [
+        [
+          {
+            "node": "Analyse reading",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "tags": []
+}

@@ -1,0 +1,28 @@
+# Not a complete n8n setup: only the parts these workflows need.
+# Add the two volumes to your existing n8n service.
+#
+# The food and BP photos are kept on a NAS share so they sit with the rest of
+# your files. n8n reaches them through two CIFS volumes, mounted inside n8n's
+# allowed file folder (/home/node/.n8n-files). If you'd rather keep the photos
+# on the server itself, use plain folders instead and leave the CIFS part out.
+services:
+  n8n:
+    # ...your existing n8n settings...
+    volumes:
+      # ...your existing volumes...
+      - food-log:/home/node/.n8n-files/food-log      # food photos + defaults.txt
+      - bp-photos:/home/node/.n8n-files/bp-photos    # blood pressure photos
+
+volumes:
+  food-log:
+    driver: local
+    driver_opts:
+      type: cifs
+      device: "//your-nas/health/food-log"
+      o: "username=your-nas-user,password=${NAS_N8N_PASSWORD},vers=3.0,uid=1000,gid=1000"
+  bp-photos:
+    driver: local
+    driver_opts:
+      type: cifs
+      device: "//your-nas/health/bp-images"
+      o: "username=your-nas-user,password=${NAS_N8N_PASSWORD},vers=3.0,uid=1000,gid=1000"
