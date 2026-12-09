@@ -62,4 +62,10 @@ test('no WHERE line without a location, or with the home check switched off', as
   assert.strictEqual(whereLine(await build(45.4237, -75.7010, false)), null);
 });
 
+test('tells the model to match the note to a default, and that real zeros are fine', async () => {
+  const prompt = (await build(null, null, false))[0].json.body.messages[0].content;
+  assert.match(prompt, /names an item that has a default/);
+  assert.match(prompt, /zero is the right answer/);
+});
+
 done();
