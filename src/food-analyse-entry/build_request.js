@@ -59,7 +59,9 @@ const prompt = [
   '',
   `NOTE FROM THE PERSON: ${note || '(none)'}`,
   whereLine,
-  entry.imageBase64 ? '' : '(The photo could not be loaded this time. Estimate from the note and defaults alone.)',
+  !entry.photo_path
+    ? '(This entry has no photo; it was entered by hand. Estimate from the note and defaults alone.)'
+    : entry.imageBase64 ? '' : '(The photo could not be loaded this time. Estimate from the note and defaults alone.)',
   '',
   'DEFAULTS:',
   defaults || '(none)',

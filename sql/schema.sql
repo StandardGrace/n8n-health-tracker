@@ -8,8 +8,8 @@
 ------------------------------------------------------------------ food
 CREATE TABLE food_log (
   id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  eaten_at            timestamptz NOT NULL,                 -- photo's EXIF time, or the upload time
-  time_source         text NOT NULL CHECK (time_source IN ('photo', 'upload')),
+  eaten_at            timestamptz NOT NULL,                 -- photo's EXIF time, the upload time, or the time picked on the manual form
+  time_source         text NOT NULL CHECK (time_source IN ('photo', 'upload', 'manual')),
   uploaded_at         timestamptz NOT NULL DEFAULT now(),
   photo_path          text,
   photo_hash          text,                                 -- fingerprint of the uploaded file, for duplicate checks
