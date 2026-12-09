@@ -66,6 +66,7 @@ test('tells the model to match the note to a default, and that real zeros are fi
   const prompt = (await build(null, null, false))[0].json.body.messages[0].content;
   assert.match(prompt, /names an item that has a default/);
   assert.match(prompt, /zero is the right answer/);
+  assert.match(prompt, /portion: just the amount, short/);
 });
 
 done();

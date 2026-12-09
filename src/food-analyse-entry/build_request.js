@@ -48,6 +48,7 @@ const prompt = [
   '',
   'List each separate item: the main food, sides, sauces and dressings, drinks, and add-ins like cream, milk or sweetener.',
   'Give each item an estimated portion and its nutrition. Include cooking oil or butter you would reasonably expect.',
+  'portion: just the amount, short, like "10 oz", "1 cup" or "2 slices". No descriptions.',
   'Use typical Canadian nutrition values. Give your best realistic estimate; do not return zeros just because you are unsure. But when an item really has none (water, black coffee, tea, sweetener, sugar-free drinks), zero is the right answer.',
   '',
   'entry_type: "meal" for a meal, "snack" for a small item between meals, "drink" if it is only a beverage.',
