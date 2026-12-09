@@ -1,0 +1,403 @@
+{
+  "name": "Food - manual entry",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Food log - manual entry",
+        "formDescription": "For when there's no photo. Say what you had and when; the estimate is made from your description and your defaults.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "What you had",
+              "fieldType": "textarea",
+              "requiredField": true,
+              "placeholder": "e.g. 1 slice white toast with butter"
+            },
+            {
+              "fieldLabel": "Date",
+              "fieldType": "date",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Time",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "00:00"
+                  },
+                  {
+                    "option": "00:30"
+                  },
+                  {
+                    "option": "01:00"
+                  },
+                  {
+                    "option": "01:30"
+                  },
+                  {
+                    "option": "02:00"
+                  },
+                  {
+                    "option": "02:30"
+                  },
+                  {
+                    "option": "03:00"
+                  },
+                  {
+                    "option": "03:30"
+                  },
+                  {
+                    "option": "04:00"
+                  },
+                  {
+                    "option": "04:30"
+                  },
+                  {
+                    "option": "05:00"
+                  },
+                  {
+                    "option": "05:30"
+                  },
+                  {
+                    "option": "06:00"
+                  },
+                  {
+                    "option": "06:30"
+                  },
+                  {
+                    "option": "07:00"
+                  },
+                  {
+                    "option": "07:30"
+                  },
+                  {
+                    "option": "08:00"
+                  },
+                  {
+                    "option": "08:30"
+                  },
+                  {
+                    "option": "09:00"
+                  },
+                  {
+                    "option": "09:30"
+                  },
+                  {
+                    "option": "10:00"
+                  },
+                  {
+                    "option": "10:30"
+                  },
+                  {
+                    "option": "11:00"
+                  },
+                  {
+                    "option": "11:30"
+                  },
+                  {
+                    "option": "12:00"
+                  },
+                  {
+                    "option": "12:30"
+                  },
+                  {
+                    "option": "13:00"
+                  },
+                  {
+                    "option": "13:30"
+                  },
+                  {
+                    "option": "14:00"
+                  },
+                  {
+                    "option": "14:30"
+                  },
+                  {
+                    "option": "15:00"
+                  },
+                  {
+                    "option": "15:30"
+                  },
+                  {
+                    "option": "16:00"
+                  },
+                  {
+                    "option": "16:30"
+                  },
+                  {
+                    "option": "17:00"
+                  },
+                  {
+                    "option": "17:30"
+                  },
+                  {
+                    "option": "18:00"
+                  },
+                  {
+                    "option": "18:30"
+                  },
+                  {
+                    "option": "19:00"
+                  },
+                  {
+                    "option": "19:30"
+                  },
+                  {
+                    "option": "20:00"
+                  },
+                  {
+                    "option": "20:30"
+                  },
+                  {
+                    "option": "21:00"
+                  },
+                  {
+                    "option": "21:30"
+                  },
+                  {
+                    "option": "22:00"
+                  },
+                  {
+                    "option": "22:30"
+                  },
+                  {
+                    "option": "23:00"
+                  },
+                  {
+                    "option": "23:30"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": {
+          "path": "food-manual"
+        }
+      },
+      "name": "Manual entry form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "webhookId": "5d0c7a3e-9b4f-4c61-a2e8-3f7b1d9c6e42",
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns the manual form into an entry: works out the date and time you picked\n// and checks them before anything is saved.\n\n// ===== Settings you may want to change =====\nconst TZ = 'America/Toronto';\n// ===========================================\n\n// n8n names each field after its label, so find them by how the label starts.\nconst j = $input.first().json;\nconst find = (start) => {\n  const e = Object.entries(j).find(([k]) => k.toLowerCase().startsWith(start));\n  return e ? e[1] : undefined;\n};\n\nconst note = String(find('what') || '').trim();\nconst dateRaw = String(find('date') || '').trim();\nconst timeRaw = String(find('time') || '').trim();\n\nconst problems = [];\nif (!note) problems.push('no description given');\n\nconst day = DateTime.fromFormat(dateRaw.slice(0, 10), 'yyyy-MM-dd', { zone: TZ });\nif (!day.isValid) problems.push(`date not understood (\"${dateRaw}\")`);\n\nconst t = timeRaw.match(/^(\\d{2}):(\\d{2})$/);\nif (!t) problems.push(`time not understood (\"${timeRaw}\")`);\n\nlet eatenAt = null;\nif (day.isValid && t) {\n  const eaten = day.set({ hour: Number(t[1]), minute: Number(t[2]), second: 0, millisecond: 0 });\n  // Same 10-minute allowance the photo workflow gives the camera clock.\n  if (eaten > DateTime.now().setZone(TZ).plus({ minutes: 10 })) {\n    problems.push(`${eaten.toFormat('ccc d LLL, HH:mm')} is in the future`);\n  } else {\n    eatenAt = eaten.toISO({ suppressMilliseconds: true });\n  }\n}\n\nreturn [{\n  json: {\n    ok: problems.length === 0,\n    eatenAt,\n    note,\n    problemText: problems.join('; '),\n  },\n}];\n"
+      },
+      "name": "Prepare manual entry",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "name",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "food_log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "eaten_at": "={{ $json.eatenAt }}",
+            "time_source": "manual",
+            "user_note": "={{ $json.note }}",
+            "status": "pending"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "eaten_at",
+              "displayName": "eaten_at",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "time_source",
+              "displayName": "time_source",
+              "required": true,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "user_note",
+              "displayName": "user_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Insert pending row",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        672,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Food - analyse entry"
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      },
+      "name": "Analyse entry",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        896,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ username: 'Food Log', content: '⚠️ Manual entry not saved: ' + $json.problemText + '. Please submit it again.' }) }}",
+        "options": {}
+      },
+      "name": "Tell Discord: not saved",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        672,
+        160
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Manual entry form": {
+      "main": [
+        [
+          {
+            "node": "Prepare manual entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare manual entry": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Insert pending row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Tell Discord: not saved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert pending row": {
+      "main": [
+        [
+          {
+            "node": "Analyse entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "tags": []
+}

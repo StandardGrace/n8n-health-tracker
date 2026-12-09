@@ -69,4 +69,28 @@ test('tells the model to match the note to a default, and that real zeros are fi
   assert.match(prompt, /portion: just the amount, short/);
 });
 
+test('an entry with no photo is not flagged for a missing photo, and says it was entered manually', async () => {
+  const manual = { ...row, time_source: 'manual', photo_path: null, imageBase64: null, user_note: '1 slice toast' };
+  const [o] = await parse(answer(sandwich), manual);
+  assert.strictEqual(o.json.status, 'ok');
+  assert.match(o.json.discordText, /Entry #7 · .* \(entered manually\)/);
+});
+
+test('a photo that could not be read back is still flagged', async () => {
+  const [o] = await parse(answer(sandwich), { ...row, photo_path: '2026-12-08_123000_ab12.jpg', imageBase64: null });
+  assert.strictEqual(o.json.status, 'check');
+  assert.match(o.json.check_reason, /Photo could not be loaded/);
+});
+
+test('tells the model when an entry has no photo, and when a photo failed to load', async () => {
+  const prompt = async (entry) => (await runCode('food-analyse-entry/build_request.js', {
+    input: [{ json: {}, binary: null }], nodes: { 'Encode image': [{ json: { user_note: 'toast', ...entry } }] },
+  }))[0].json.body.messages[0];
+  const manual = await prompt({ photo_path: null, imageBase64: null });
+  assert.match(manual.content, /This entry has no photo; it was entered by hand/);
+  assert.strictEqual(manual.images, undefined);
+  const broken = await prompt({ photo_path: 'x.jpg', imageBase64: null });
+  assert.match(broken.content, /The photo could not be loaded this time/);
+});
+
 done();

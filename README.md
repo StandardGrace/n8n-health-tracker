@@ -52,7 +52,7 @@ The whole thing runs on a single homelab box with an 8 GB GTX 1080 and 16 GB of 
    - `America/Toronto` with your time zone, in the Code nodes that format dates
    - **Home location (optional):** in **Food - analyse entry → Build Ollama request**, set `HOME_LAT` and `HOME_LON` to your home's coordinates. Food photographed away from home then isn't assumed to be homemade. Left as `null`, the check is off.
 6. **Import the workflows into n8n:**
-   - Import the three **analyse** and **fix** workflows first, then the upload ones, then glucose and weight.
+   - Import the three **analyse** and **fix** workflows first, then the upload ones and **Food - manual entry**, then glucose and weight.
    - On every Postgres node, pick an n8n **Postgres** credential for the health database (host: your server, port 5433, database and user `health`).
    - On each **Analyse entry**, **Analyse reading** and **Re-analyse entry** node, pick the matching analyse workflow from the list.
    - **Publish** every workflow. In n8n 2.x, Save only keeps a draft; forms and sub-workflows run the published version.
@@ -73,6 +73,7 @@ The whole thing runs on a single homelab box with an 8 GB GTX 1080 and 16 GB of 
 - Catches the same photo uploaded twice
 - Tags each entry meal, snack or drink, and flags low-confidence guesses for a second look
 - A fix link in every message: type what it actually was, and the entry is re-estimated
+- An "oops" form for food that never got a photo: say what you had, pick the date and the time (24-hour, in half-hour steps), and it's estimated from your description and your defaults
 
 **Blood pressure**
 - Several photos in one upload, one reading each, sorted by the time they were taken
@@ -103,6 +104,8 @@ This started as "log what I eat with the least possible effort" and grew from th
 **A database instead of a spreadsheet.** My blood pressure readings lived in a Google Sheet, and that was fine until photos and several kinds of readings came along. I wanted one place for all of it that I could query myself, partly to practise SQL. Postgres in its own container, with n8n's built-in Postgres node, made that easy. The rule from the start: the database stores raw readings, and anything worked out from them (averages, categories, kilograms) is calculated when I ask.
 
 **Teaching the model to listen.** The first food version identified a shepherd's pie with ketchup as something else entirely. Two fixes came out of that. A note now outranks the model, so I can just say what something is. And every Discord message has a fix link, so a wrong guess costs a few seconds instead of a bad record. Later the model got some judgement of its own: a defaults file for how I usually take my coffee, permission to include bacon it can plainly see even if I didn't mention it, and a "home or away" hint from the photo's GPS, so a restaurant meal isn't assumed to be homemade. My Contigo travel mug, front and centre, now means coffee the way I take it.
+
+**An oops button.** One morning I had a piece of toast and forgot to photograph it. Logging it that evening would have stamped it with the evening's time, and with no photo there was no EXIF date to fall back on. I still mean to take a photo every time, so instead of loosening the photo form I added a separate manual form for the misses: what I had, the date, and the time from a 24-hour dropdown. It saves a pending row like a photo would and goes through the same analysis, so the result and its fix link arrive in Discord the usual way, marked "entered manually".
 
 **Upload and go for blood pressure.** My old blood pressure workflow showed each reading on a review page before saving, because one misread number can badly skew an average. Moving it to the database, I went further: the form closes on upload, each reading is posted to Discord with its photo, and the fix link comes with the numbers filled in. The model's prompt, which I'd tuned against my monitor over time, came across word for word. The nightly job that wrote daily averages to the sheet became a database view, and its results matched the old sheet exactly for every day I'd recorded.
 

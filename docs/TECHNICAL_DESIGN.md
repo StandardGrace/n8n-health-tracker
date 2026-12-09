@@ -8,6 +8,7 @@ This document covers how the tracker is put together, what each workflow does an
 flowchart LR
   subgraph Phone["Phone or PC"]
     F1[Food photo form]
+    F5[Food manual form]
     F2[BP photo form]
     F3[Glucose CSV form]
     F4[Weight form]
@@ -16,6 +17,7 @@ flowchart LR
     FU[Food - photo to log]
     FA[Food - analyse entry]
     FF[Food - fix entry]
+    FM[Food - manual entry]
     BU[BP - photo to Readings]
     BA[BP - analyse reading]
     BF[BP - fix reading]
@@ -29,13 +31,14 @@ flowchart LR
   DV[DBeaver<br/>queries and reports]
 
   F1 --> FU --> FA
+  F5 --> FM --> FA
   F2 --> BU --> BA
   F3 --> G
   F4 --> W
   FU & BU --> P
   FA & BA -.-> O
-  FU & FA & FF & BU & BA & BF & G & W --> DB
-  FA & BA & BF & G --> DC
+  FU & FA & FF & FM & BU & BA & BF & G & W --> DB
+  FA & FM & BA & BF & G --> DC
   DC -- fix link --> FF & BF
   FF --> FA
   DB --> DV
@@ -46,6 +49,8 @@ Food and blood pressure each use three workflows:
 - an **upload** workflow behind the form: it saves the photo and a *pending* row, hands the row's ID to the analyse workflow, and finishes, so the form closes straight away
 - an **analyse** workflow: it reads the photo with the vision model, saves the result over the pending row, and posts it to Discord
 - a **fix** workflow behind the link in each Discord message
+
+Food also has a **manual entry** form for the times a photo never got taken. It writes a pending row the same way the upload workflow does and hands it to the same analyse workflow.
 
 Glucose and weight have no photos and no model, so each is a single workflow.
 
@@ -68,7 +73,7 @@ The database lives in its own Postgres container, separate from n8n's own databa
 
 ### Food - analyse entry (`workflows/food-analyse-entry.json`)
 
-1. **Load entry** and **Read photo.** A missing photo isn't fatal; the estimate is made from the note and defaults alone, and flagged.
+1. **Load entry** and **Read photo.** A photo that can't be read back isn't fatal; the estimate is made from the note and defaults alone, and flagged. An entry that never had a photo (a manual entry, with no `photo_path`) isn't flagged: the model is told there is no photo and to work from the note and defaults.
 2. **Read defaults:** `food-log/defaults.txt`, if it exists.
 3. **Build Ollama request.** The prompt sets the order of trust:
    1. the note, which decides *what* the food is
@@ -83,11 +88,27 @@ The database lives in its own Postgres container, separate from n8n's own databa
    - marks the entry `failed` if there was no usable answer, `check` if something looks off, otherwise `ok`
    - "Something looks off" means: low confidence, no items, an item with no carb estimate, more than 300 g of carbs or 3000 kcal, no entry type, or "no food seen" when there's no note to say what it was
    - builds the Discord message: name, type, carbs (and net carbs), the other nutrients, the item list, any reason to check, and the fix link
-6. **Save results** over the pending row, and **Send to Discord**. An entry re-analysed after a fix is labelled "Updated entry".
+6. **Save results** over the pending row, and **Send to Discord**. An entry re-analysed after a fix is labelled "Updated entry", and the heading says "(entered manually)" for manual entries, the way it says "(upload time; the photo had no date)" for photos without a date.
+
+If the model gives no usable answer, the ❌ message ends with "The photo and time are saved." Manual entries get the same line even though they have no photo. That's deliberate: the line is there to say the failure was in the model, not in saving the entry, and a generic wording does that job.
 
 ### Food - fix entry (`workflows/food-fix-entry.json`)
 
 The fix link opens a form with the entry number filled in. Typing what it actually was saves that as the note and re-runs the analyse workflow, so the new estimate arrives in Discord like the first one did.
+
+### Food - manual entry (`workflows/food-manual-entry.json`)
+
+The "oops" form, for food that never got a photo. Its URL ends in `/form/food-manual`.
+
+1. **Manual entry form:** what you had, the date and the time, all required. n8n forms have a date picker but no time picker, so the time is a 24-hour dropdown in half-hour steps (`00:00` to `23:30`). The date field can't default to today, so it's picked every time.
+2. **Prepare manual entry:** turns the date and time into a local timestamp (`America/Toronto` in its settings block), with summer and winter time handled. A time more than 10 minutes in the future is refused, the same allowance the photo workflow gives a camera clock.
+3. **Valid?** A problem (no description, an unreadable date or time, a future time) means nothing is saved, and Discord gets "Manual entry not saved" with the reason, so it can't fail silently.
+4. **Insert pending row:** time, `time_source = manual` and the description as the note, with status `pending`. No photo, fingerprint or location.
+5. **Analyse entry:** starts the analyse workflow without waiting for it, exactly as the upload workflow does.
+
+There's no duplicate check: with no photo there's nothing reliable to match on, so submitting the same thing twice makes two entries. The fix link works the same as for a photo entry.
+
+**Upgrading an existing database:** the `time_source` check has to allow `manual`. In a transaction, drop `food_log_time_source_check` and add it back as `CHECK (time_source IN ('photo', 'upload', 'manual'))`. `sql/schema.sql` already has it for new setups.
 
 ### BP - photo to Readings (`workflows/bp-photo-to-readings.json`)
 
@@ -134,7 +155,7 @@ Copies my old Google Sheet of readings into `bp_readings`. It first counts the r
 
 | Table / view | What | Written by |
 |---|---|---|
-| `food_log` | One row per photo: time and where it came from, photo path and fingerprint, GPS position, note, the model's items and totals, status and reason, model name | Food upload (pending row), analyse (results), fix (note) |
+| `food_log` | One row per entry: time and where it came from (`photo`, `upload` or `manual`), photo path and fingerprint, GPS position, note, the model's items and totals, status and reason, model name | Food upload and manual entry (pending row), analyse (results), fix (note) |
 | `bp_readings` | One row per photo: time and source, systolic, diastolic, pulse, status, notes, photo path and fingerprint, original file name, model name | BP upload, analyse, fix; one-time migration |
 | `glucose_readings` | Time and mmol/L; the time is unique | Glucose import |
 | `weight_readings` | Time and pounds | Weight form |
@@ -158,7 +179,7 @@ Statuses are the same in both photo tables:
 - **Pending row first.** The row exists before the model is asked. If the model, Discord or n8n fails partway through, the photo and the entry are still there.
 - **Make ignoring harmless.** Nothing waits for my reply. A result I never look at stays as it is, flagged if it needs it, and the fix link in Discord is there if I want it.
 - **Flag, don't discard.** A doubtful reading is saved with status `check` and the reason, never dropped. Daily averages leave out `check` readings and say so.
-- **Times from the photo.** EXIF time first, upload time as a labelled fallback, and the source is stored on every row. Uploading a day's photos in the evening logs them at the right times.
+- **Times from the photo.** EXIF time first, upload time as a labelled fallback, and the source is stored on every row. Uploading a day's photos in the evening logs them at the right times. With no photo at all, the manual form's time is stored with the source `manual`.
 - **Two layers against duplicates.** Fingerprint and photo time for photos; a unique timestamp plus "skip what's already there" for glucose.
 - **The model chooses, code counts.** The model lists items and their nutrients; adding them up, rounding and range checks happen in code, where they can be tested.
 - **Settings at the top.** Every Code node that has something to change (addresses, folders, time zone, home location) has a marked settings block at the top.
@@ -182,6 +203,7 @@ Statuses are the same in both photo tables:
 15. **Weight in pounds.** It's what my scale shows. Kilograms are shown on the confirmation page and can be calculated in any query.
 16. **Local AI only.** Photos of my meals and my health readings stay at home, there's no cost per photo, and the GPU was already there. One vision model (`qwen3-vl:8b-instruct`) handles both food and the BP display.
 17. **Built from source files.** Each workflow is generated by a Python script from one JavaScript file per Code node, the same as my recipe system. That keeps the code readable, diffable and testable outside n8n.
+18. **A separate form for missed photos.** I still mean to photograph everything, so the photo form stays photo-only, and the misses go through their own manual form. It reuses the analyse workflow, so a manual entry is estimated, flagged, posted and fixed exactly like a photo entry with a note and no picture.
 
 ## Bugs found along the way
 
@@ -225,4 +247,4 @@ python3 gen.py        # rebuilds one workflow
 node test.js          # tests one workflow
 ```
 
-The tests run the real Code-node files against sample inputs: made-up photos (one carries the GPS position of Parliament Hill in Ottawa), a sample mySugr export, and model answers including broken ones. They cover the decision logic: EXIF and GPS reading, duplicate detection, the order of trust and the home/away line, totals and flags, BP ranges and fix links, time zones in the glucose import, and weight checks. Talking to Postgres, Ollama and Discord is tested by running the workflows in n8n.
+The tests run the real Code-node files against sample inputs: made-up photos (one carries the GPS position of Parliament Hill in Ottawa), a sample mySugr export, and model answers including broken ones. They cover the decision logic: EXIF and GPS reading, duplicate detection, the order of trust and the home/away line, totals and flags, entries with no photo, manual-entry times and the future-time check, BP ranges and fix links, time zones in the glucose import, and weight checks. Talking to Postgres, Ollama and Discord is tested by running the workflows in n8n.

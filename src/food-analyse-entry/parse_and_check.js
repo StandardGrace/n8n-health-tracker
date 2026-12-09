@@ -26,7 +26,7 @@ if (!raw) {
     if (!parsed) problems.push('Model answer was not valid JSON');
   }
 }
-if (!row.imageBase64) problems.push('Photo could not be loaded');
+if (row.photo_path && !row.imageBase64) problems.push('Photo could not be loaded');
 
 const NUTRIENTS = ['calories_kcal', 'carbs_g', 'fibre_g', 'sugars_g', 'protein_g',
   'fat_g', 'sat_fat_g', 'cholesterol_mg', 'sodium_mg'];
@@ -41,7 +41,9 @@ const round = (k, v) => (v === null ? null : WHOLE.has(k) ? Math.round(v) : Math
 let eaten = DateTime.fromISO(String(row.eaten_at));
 if (!eaten.isValid) eaten = DateTime.fromJSDate(new Date(row.eaten_at));
 const timeLabel = eaten.setZone(TZ).toFormat('ccc d LLL, HH:mm');
-const timeExtra = row.time_source === 'upload' ? ' (upload time; the photo had no date)' : '';
+const timeExtra = row.time_source === 'upload' ? ' (upload time; the photo had no date)'
+  : row.time_source === 'manual' ? ' (entered manually)'
+  : '';
 const fixLine = `✏️ Wrong? Fix it: <${FIX_FORM_URL}?Entry=${row.id}>`;
 const heading = `${isUpdate ? '🔁 Updated entry' : '🍽️ Entry'} #${row.id} · ${timeLabel}${timeExtra}`;
 
