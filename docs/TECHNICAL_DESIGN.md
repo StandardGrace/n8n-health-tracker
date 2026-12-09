@@ -73,10 +73,10 @@ The database lives in its own Postgres container, separate from n8n's own databa
 3. **Build Ollama request.** The prompt sets the order of trust:
    1. the note, which decides *what* the food is
    2. what the photo clearly shows (an extra item, restaurant packaging)
-   3. the defaults, for what a photo can't show
+   3. the defaults, for what a photo can't show. When the note or photo names an item that has a default ("iced tea" and an ICED TEA default), the default's details apply unless the note says otherwise
    4. the model's judgement, for portions
 
-   If a home location is set, a **WHERE** line says whether the photo was taken at home or how far away. Away from home, home-made defaults (bagels, breakfast sandwich) don't apply, but drinks in my own mug still do. The model must answer in a fixed JSON shape: a name, a type (meal, snack or drink), whether it saw food at all, its confidence, and a list of items, each with a portion and nine nutrients.
+   If a home location is set, a **WHERE** line says whether the photo was taken at home or how far away. Away from home, home-made defaults (bagels, breakfast sandwich) don't apply, but drinks in my own mug still do. The model must answer in a fixed JSON shape: a name, a type (meal, snack or drink), whether it saw food at all, its confidence, and a list of items, each with a portion and nine nutrients. Portions must be a short amount ("10 oz", "2 slices"), not a description. The model is told not to answer zero just because it's unsure, but that zero is right for things that really have none, like water, tea or sugar-free drinks.
 4. **Ask Ollama:** temperature 0, with a 5-minute timeout.
 5. **Parse & check:**
    - adds up each nutrient across the items, in code, and rounds it
@@ -173,7 +173,7 @@ Statuses are the same in both photo tables:
 6. **A fix link in every message.** A wrong guess costs a few seconds to correct. The BP link comes with the model's numbers filled in, so a fix is usually one changed number.
 7. **Three workflows per photo log.** Upload, analyse and fix, the same split as in my recipe system. The analyse workflow is shared, so a fixed entry is re-estimated exactly the way a new one is.
 8. **My note outranks the model.** When I say what something is, the model's own identification doesn't matter. It still adds what it can plainly see, like bacon I didn't mention.
-9. **A defaults file outside the workflow.** How I take my coffee changes more often than the workflow should. A plain text file in the photo folder can be edited from my PC, and the next entry picks it up.
+9. **A defaults file outside the workflow.** How I take my coffee changes more often than the workflow should. A plain text file in the photo folder can be edited from my PC, and the next entry picks it up. The prompt spells out that a note naming an item ("iced tea") means that item's default applies: an 8B model didn't make that link reliably on its own.
 10. **Home or away from GPS, worked out locally.** Distance from home is calculated in the workflow, and only "at home" or "about 12 km away" goes into the prompt. Coordinates never leave the server. Away from home, home-made defaults don't apply.
 11. **One photo, one entry.** Food is one photo per upload, so an entry always maps to one photo. Blood pressure takes several at once, since a session is usually three readings.
 12. **JPEG to the model.** Ollama can't open WebP. The saved photo is what the model reads, so it's always JPEG.
@@ -195,6 +195,8 @@ Statuses are the same in both photo tables:
 | Discord rejected the message body as invalid JSON | A leading `=` pasted into a field already in expression mode | Expression-mode fields take `{{ }}` without the `=` |
 | "column photo_hash does not exist" on upload | The new version's columns weren't added to the existing table | `ALTER TABLE`; `sql/schema.sql` now has every column |
 | A BP fix kept only part of the reading's time note | The notes were split on ";" and only one piece was kept | Keep every note about the time, whole |
+| A note of "Iced tea" got 16 g of carbs, though the defaults said no sugar | The prompt never said to match the note to a default, and its "don't answer zero" rule pushed toward a sweetened guess | Tell the model to apply a default when the note names its item, and that true zeros are fine |
+| Portions like "Soaked in a 10 oz glass jar" | The prompt asked for a portion without saying what one looks like | Portions must be a short amount, with no description |
 
 ## Repository layout
 
