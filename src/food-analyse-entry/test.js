@@ -3,11 +3,16 @@ const { runCode, test, done } = require('../test-harness/run');
 
 const row = { id: 7, eaten_at: '2026-12-08T17:30:00.000Z', time_source: 'photo', user_note: null, food_name: null, imageBase64: 'x' };
 const answer = (obj) => ({ message: { content: JSON.stringify(obj) } });
+// The model answers like a nutrition label: per-100 g values, the weight of one unit and a count.
+const label = (name, unit, count, gramsPerUnit, per100) => ({
+  name, unit, count, grams_per_unit: gramsPerUnit,
+  ...Object.fromEntries(Object.entries(per100).map(([k, v]) => [`${k}_per_100g`, v])),
+});
 const sandwich = {
   food_name: 'turkey sandwich and chips', entry_type: 'meal', is_food: true, confidence: 'medium',
   items: [
-    { name: 'turkey sandwich', portion: '1 sandwich', grams: 200, calories_kcal: 400, carbs_g: 35.24, fibre_g: 4, sugars_g: 5, protein_g: 25, fat_g: 15, sat_fat_g: 3, cholesterol_mg: 50, sodium_mg: 900 },
-    { name: 'chips', portion: 'small bag', grams: 28, calories_kcal: 150, carbs_g: 15, fibre_g: 1, sugars_g: 0, protein_g: 2, fat_g: 10, sat_fat_g: 1, cholesterol_mg: 0, sodium_mg: 170 },
+    label('turkey sandwich', 'sandwich', 1, 200, { calories_kcal: 200, carbs_g: 17.62, fibre_g: 2, sugars_g: 2.5, protein_g: 12.5, fat_g: 7.5, sat_fat_g: 1.5, cholesterol_mg: 25, sodium_mg: 450 }),
+    label('chips', 'serving', 1, 50, { calories_kcal: 300, carbs_g: 30, fibre_g: 2, sugars_g: 0, protein_g: 4, fat_g: 20, sat_fat_g: 2, cholesterol_mg: 0, sodium_mg: 340 }),
   ],
 };
 const parse = (resp, r = row) => runCode('food-analyse-entry/parse_and_check.js', {
@@ -66,7 +71,12 @@ test('tells the model to match the note to a default, and that real zeros are fi
   const prompt = (await build(null, null, false))[0].json.body.messages[0].content;
   assert.match(prompt, /names an item that has a default/);
   assert.match(prompt, /zero is the right answer/);
-  assert.match(prompt, /portion: just the amount, short/);
+  assert.match(prompt, /grams_per_unit: the weight of ONE WHOLE unit/);
+});
+
+test('asks Ollama for a context big enough for the photo and the answer', async () => {
+  const out = await build(null, null, false);
+  assert.strictEqual(out[0].json.body.options.num_ctx, 8192);
 });
 
 test('an entry with no photo is not flagged for a missing photo, and says it was entered manually', async () => {
@@ -91,6 +101,51 @@ test('tells the model when an entry has no photo, and when a photo failed to loa
   assert.strictEqual(manual.images, undefined);
   const broken = await prompt({ photo_path: 'x.jpg', imageBase64: null });
   assert.match(broken.content, /The photo could not be loaded this time/);
+});
+
+const meal = (items) => answer({ food_name: 'roast beef dinner', entry_type: 'meal', is_food: true, confidence: 'medium', items });
+const beef = (gramsPerUnit) => label('roast beef', 'oz', 8, gramsPerUnit, { calories_kcal: 165, carbs_g: 0.3, fibre_g: 0, sugars_g: 0, protein_g: 28, fat_g: 9, sat_fat_g: 4, cholesterol_mg: 75, sodium_mg: 280 });
+const mash = (unit, gramsPerUnit) => label('mashed potatoes', unit, 0.5, gramsPerUnit, { calories_kcal: 92, carbs_g: 15, fibre_g: 1, sugars_g: 1, protein_g: 2, fat_g: 0.5, sat_fat_g: 0.2, cholesterol_mg: 3, sodium_mg: 27 });
+
+test('works out amounts from per-100 g values, a unit weight and a count', async () => {
+  const [o] = await parse(meal([mash('cup', 210)]));
+  const [item] = JSON.parse(o.json.items_json);
+  assert.strictEqual(item.grams, 105);
+  assert.strictEqual(item.carbs_g, 15.8);
+  assert.strictEqual(item.portion, '0.5 cups');
+  assert.strictEqual(o.json.status, 'ok');
+});
+
+test('weight units use their real weight, not the model\'s (8 oz of beef once came out as 1816 g)', async () => {
+  const [o] = await parse(meal([beef(227)]));
+  const [item] = JSON.parse(o.json.items_json);
+  assert.strictEqual(item.grams, 227);
+  assert.strictEqual(item.calories_kcal, 374);
+  assert.strictEqual(o.json.status, 'ok');
+  for (const [unit, grams] of [['ounces', 227], ['lb', 3629], ['g', 8]]) {
+    const [p] = await parse(meal([{ ...beef(999), unit }]));
+    assert.strictEqual(JSON.parse(p.json.items_json)[0].grams, grams, unit);
+  }
+});
+
+test('flags a volume unit heavier than any food could be', async () => {
+  const [o] = await parse(meal([beef(28), mash('cups', 480)]));
+  assert.strictEqual(o.json.status, 'check');
+  assert.match(o.json.check_reason, /Weight looks too high for: mashed potatoes \(480 g per cup\)/);
+  const [ok] = await parse(meal([mash('tbsp', 21)]));
+  assert.strictEqual(ok.json.status, 'ok');
+});
+
+test('flags items with no count or no weight', async () => {
+  const [o] = await parse(meal([{ ...mash('cup', null), count: null }]));
+  assert.match(o.json.check_reason, /counted as 1/);
+  assert.match(o.json.check_reason, /no weight, so no nutrition/);
+});
+
+test('says when the model ran out of room for its answer', async () => {
+  const [o] = await parse({ message: { content: '{"food_name": "roast' }, done_reason: 'length' });
+  assert.strictEqual(o.json.status, 'failed');
+  assert.match(o.json.check_reason, /cut off/);
 });
 
 done();
