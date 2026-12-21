@@ -76,17 +76,24 @@ The database lives in its own Postgres container, separate from n8n's own databa
 1. **Load entry** and **Read photo.** A photo that can't be read back isn't fatal; the estimate is made from the note and defaults alone, and flagged. An entry that never had a photo (a manual entry, with no `photo_path`) isn't flagged: the model is told there is no photo and to work from the note and defaults.
 2. **Read defaults:** `food-log/defaults.txt`, if it exists.
 3. **Build Ollama request.** The prompt sets the order of trust:
-   1. the note, which decides *what* the food is
+   1. the note, which decides *what* the food is and, when it gives a number or amount ("2 sandwiches", "a large bowl"), *how much*
    2. what the photo clearly shows (an extra item, restaurant packaging)
    3. the defaults, for what a photo can't show. When the note or photo names an item that has a default ("iced tea" and an ICED TEA default), the default's details apply unless the note says otherwise
-   4. the model's judgement, for portions
+   4. the model's judgement, for amounts the note doesn't give
 
-   If a home location is set, a **WHERE** line says whether the photo was taken at home or how far away. Away from home, home-made defaults (bagels, breakfast sandwich) don't apply, but drinks in my own mug still do. The model must answer in a fixed JSON shape: a name, a type (meal, snack or drink), whether it saw food at all, its confidence, and a list of items, each with a portion and nine nutrients. Portions must be a short amount ("10 oz", "2 slices"), not a description. The model is told not to answer zero just because it's unsure, but that zero is right for things that really have none, like water, tea or sugar-free drinks.
-4. **Ask Ollama:** temperature 0, with a 5-minute timeout.
+   If a home location is set, a **WHERE** line says whether the photo was taken at home or how far away. Away from home, home-made defaults (bagels, breakfast sandwich) don't apply, but drinks in my own mug still do. The model must answer in a fixed JSON shape: a name, a type (meal, snack or drink), whether it saw food at all, its confidence, and a list of items. Each item is described like a nutrition label, and the code does the arithmetic (decision 19):
+   - **unit:** one whole standard measure or piece, singular ("cup", "tbsp", "oz", "slice", "egg"). Half a cup is unit "cup" with count 0.5, never a fraction in the unit. "Slice" is only for thinly sliced things (bread, cheese, deli meat); steak, chicken, fish and other meat are measured in oz.
+   - **count:** how many of that unit in the whole entry, with repeats multiplied out (2 sandwiches with 2 slices of bread each is 4 slices)
+   - **grams_per_unit:** the weight of one whole unit, as eaten
+   - **nine nutrients per 100 g,** as eaten
+
+   The prompt also says to break built dishes into their parts (a sandwich is 2 slices of bread unless the note or photo says otherwise) and to include the cooking oil or butter you'd expect. The model is told not to answer zero just because it's unsure, but that zero is right for things that really have none, like water, tea or sugar-free drinks.
+4. **Ask Ollama:** temperature 0, an 8192-token context (`CONTEXT_TOKENS`, decision 22), and a 5-minute timeout.
 5. **Parse & check:**
-   - adds up each nutrient across the items, in code, and rounds it
-   - marks the entry `failed` if there was no usable answer, `check` if something looks off, otherwise `ok`
-   - "Something looks off" means: low confidence, no items, an item with no carb estimate, more than 300 g of carbs or 3000 kcal, no entry type, or "no food seen" when there's no note to say what it was
+   - works out each item's weight (weight of one unit × count) and its nutrients (per-100 g value × weight ÷ 100). Weight units (g, kg, oz, lb) use their real weight, whatever the model said (decision 20). The saved items hold the full amounts and a portion like "0.5 cups", so reports don't need to know about units.
+   - adds up each nutrient across the items and rounds it
+   - marks the entry `failed` if there was no usable answer, `check` if something looks off, otherwise `ok`. An answer cut off because the model ran out of room says so, and points to `CONTEXT_TOKENS`.
+   - "Something looks off" means: low confidence, no items, an item with no carb estimate, an item with no count (counted as 1) or no weight, a volume unit heavier than any food could be (decision 21), more than 300 g of carbs or 3000 kcal, no entry type, or "no food seen" when there's no note to say what it was
    - builds the Discord message: name, type, carbs (and net carbs), the other nutrients, the item list, any reason to check, and the fix link
 6. **Save results** over the pending row, and **Send to Discord**. An entry re-analysed after a fix is labelled "Updated entry", and the heading says "(entered manually)" for manual entries, the way it says "(upload time; the photo had no date)" for photos without a date.
 
@@ -181,7 +188,7 @@ Statuses are the same in both photo tables:
 - **Flag, don't discard.** A doubtful reading is saved with status `check` and the reason, never dropped. Daily averages leave out `check` readings and say so.
 - **Times from the photo.** EXIF time first, upload time as a labelled fallback, and the source is stored on every row. Uploading a day's photos in the evening logs them at the right times. With no photo at all, the manual form's time is stored with the source `manual`.
 - **Two layers against duplicates.** Fingerprint and photo time for photos; a unique timestamp plus "skip what's already there" for glucose.
-- **The model chooses, code counts.** The model lists items and their nutrients; adding them up, rounding and range checks happen in code, where they can be tested.
+- **The model chooses, code counts.** The model lists items, their units and their per-100 g nutrients; every multiplication, total, rounding and range check happens in code, where it can be tested. Anything that never changes, like the weight of an ounce, is never asked of the model.
 - **Settings at the top.** Every Code node that has something to change (addresses, folders, time zone, home location) has a marked settings block at the top.
 
 ## Decision log
@@ -204,6 +211,10 @@ Statuses are the same in both photo tables:
 16. **Local AI only.** Photos of my meals and my health readings stay at home, there's no cost per photo, and the GPU was already there. One vision model (`qwen3-vl:8b-instruct`) handles both food and the BP display.
 17. **Built from source files.** Each workflow is generated by a Python script from one JavaScript file per Code node, the same as my recipe system. That keeps the code readable, diffable and testable outside n8n.
 18. **A separate form for missed photos.** I still mean to photograph everything, so the photo form stays photo-only, and the misses go through their own manual form. It reuses the analyse workflow, so a manual entry is estimated, flagged, posted and fixed exactly like a photo entry with a note and no picture.
+19. **The model answers like a nutrition label; code does the arithmetic.** The model gives per-100 g values, the weight of one unit and a count, and the workflow multiplies them out. Asked for the nutrition of an amount directly, the 8B model was unreliable at the maths: asked for "one unit" of a half cup, it gave the values for the half cup, so the half got applied twice.
+20. **Weight units use their real weight.** An ounce is 28.35 g whatever the food, so for g, kg, oz and lb the code uses the real figure and ignores the model's. The prompt already said "one oz is 28", and the model still gave the weight of all 8 oz of a roast beef as the weight of one, which made the beef 1,816 g and the meal 3,097 kcal. A rule the code can enforce is better enforced than asked for.
+21. **An impossible-weight check for volume units.** For cups, spoons, ml and fl oz the weight really does depend on the food, so the model still estimates it. But no food is much denser than honey (about 1.4 g/ml), so anything over 1.5 g per ml (375 g per cup) is flagged for a look instead of trusted. A flat limit on an item's weight wouldn't work: 2 cups of rice counted twice is still under 1 kg, while a large drink can rightly be over it.
+22. **A bigger context for the model.** Ollama's default context is 4,096 tokens, and a photo alone takes about 2,500, so a meal's answer got cut off partway through its JSON. The request sets 8,192.
 
 ## Bugs found along the way
 
@@ -218,7 +229,10 @@ Statuses are the same in both photo tables:
 | "column photo_hash does not exist" on upload | The new version's columns weren't added to the existing table | `ALTER TABLE`; `sql/schema.sql` now has every column |
 | A BP fix kept only part of the reading's time note | The notes were split on ";" and only one piece was kept | Keep every note about the time, whole |
 | A note of "Iced tea" got 16 g of carbs, though the defaults said no sugar | The prompt never said to match the note to a default, and its "don't answer zero" rule pushed toward a sweetened guess | Tell the model to apply a default when the note names its item, and that true zeros are fine |
-| Portions like "Soaked in a 10 oz glass jar" | The prompt asked for a portion without saying what one looks like | Portions must be a short amount, with no description |
+| Portions like "Soaked in a 10 oz glass jar" | The prompt asked for a portion without saying what one looks like | Portions must be a short amount, with no description (later replaced by units and counts, decision 19) |
+| Half a cup counted as a quarter | Asked for the values of "one unit", the model gave them for the half cup it saw, and the count of 0.5 was applied on top | The model gives per-100 g values and the weight of one whole unit; the code multiplies (decision 19) |
+| Answers for bigger meals cut off and saved as "not valid JSON" | Ollama's default 4,096-token context; the photo alone uses about 2,500 | An 8,192-token context, and a "cut off" message that names the setting (decision 22) |
+| 8 oz of roast beef logged as 1,816 g and 2,996 kcal | The model gave the weight of all 8 oz as the weight of one oz, despite the prompt saying an oz is 28 g | Weight units use their real weight in code (decision 20), and volume units get an impossible-weight check (decision 21) |
 
 ## Repository layout
 
@@ -247,4 +261,4 @@ python3 gen.py        # rebuilds one workflow
 node test.js          # tests one workflow
 ```
 
-The tests run the real Code-node files against sample inputs: made-up photos (one carries the GPS position of Parliament Hill in Ottawa), a sample mySugr export, and model answers including broken ones. They cover the decision logic: EXIF and GPS reading, duplicate detection, the order of trust and the home/away line, totals and flags, entries with no photo, manual-entry times and the future-time check, BP ranges and fix links, time zones in the glucose import, and weight checks. Talking to Postgres, Ollama and Discord is tested by running the workflows in n8n.
+The tests run the real Code-node files against sample inputs: made-up photos (one carries the GPS position of Parliament Hill in Ottawa), a sample mySugr export, and model answers including broken ones. They cover the decision logic: EXIF and GPS reading, duplicate detection, the order of trust and the home/away line, unit weights, totals and flags (including impossible weights and cut-off answers), entries with no photo, manual-entry times and the future-time check, BP ranges and fix links, time zones in the glucose import, and weight checks. Talking to Postgres, Ollama and Discord is tested by running the workflows in n8n.

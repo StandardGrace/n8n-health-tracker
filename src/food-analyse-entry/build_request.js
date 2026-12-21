@@ -1,6 +1,9 @@
 // ===== Settings you may want to change =====
 const OLLAMA_URL = 'http://your-server:11434';
 const OLLAMA_MODEL = 'qwen3-vl:8b-instruct';
+// Room for the photo, the prompt, your defaults and the answer, in tokens. Ollama's
+// default (4096) is too small: a photo alone is about 2500, so a meal's answer got cut off.
+const CONTEXT_TOKENS = 8192;
 // Your home's location, for telling home meals from meals out. Copy the numbers
 // from Google Maps (right-click your house; the first line is latitude, longitude).
 // Leave as null to switch the home/away check off.
@@ -41,14 +44,20 @@ const prompt = [
   'You are estimating nutrition for ONE food log entry. You get a photo, and possibly a note and a list of defaults from the person who ate it.',
   '',
   'Sources of truth, in this order:',
-  '1. THE NOTE, if there is one, is the final word on WHAT the food or drink is. Never contradict it. If the note says "tea", it is tea, whatever the photo looks like.',
+  '1. THE NOTE, if there is one, is the final word on WHAT the food or drink is and HOW MUCH there was. Never contradict it. If the note says "tea", it is tea, whatever the photo looks like. If the note gives a number or amount ("2 sandwiches", "3 cookies", "a large bowl"), use exactly that, even if the photo shows less.',
   '2. WHAT THE PHOTO CLEARLY SHOWS comes next. If you can plainly see something the note did not mention (for example, bacon in a sandwich), include it. If the photo clearly shows a restaurant or store (branded packaging, cups, wrappers, trays), do not apply the home defaults to that food.',
   '3. THE DEFAULTS describe how this person usually has certain items. Use them to fill in what a photo cannot show (what is in a coffee, which kind of bagel), unless the note, the photo or the location clearly says otherwise. When the note or the photo names an item that has a default (for example the note says "iced tea" and the defaults have ICED TEA), use that default\'s details unless the note says otherwise.',
-  '4. For portion sizes, judge from the photo.',
+  '4. For amounts the note does not give, judge from the photo.',
   '',
   'List each separate item: the main food, sides, sauces and dressings, drinks, and add-ins like cream, milk or sweetener.',
-  'Give each item an estimated portion and its nutrition. Include cooking oil or butter you would reasonably expect.',
-  'portion: just the amount, short, like "10 oz", "1 cup" or "2 slices". No descriptions.',
+  'Break dishes that are built from parts into their parts. A sandwich is made with 2 slices of bread unless the note or photo shows otherwise (open-faced, a wrap, a bun).',
+  'Include cooking oil or butter you would reasonably expect.',
+  'For each item give:',
+  '- unit: ONE WHOLE standard measure or piece, singular, like "cup", "tbsp", "tsp", "oz", "slice", "egg" or "cookie". Never put an amount or fraction in the unit: for half a cup, the unit is "cup" and the count is 0.5. Use "slice" only for things cut in thin standard slices (bread, cheese, deli meat); measure steak, chicken, fish and other meat in "oz".',
+  '- count: how many of that unit there are IN TOTAL for the whole entry; fractions are fine. Multiply out repeats: 2 sandwiches with 2 slices of bread each is count 4 for the bread; 2 sandwiches with 1 tsp of mayo each is count 2 for the mayo.',
+  '- grams_per_unit: the weight of ONE WHOLE unit (one full cup, one slice, one oz is 28), as eaten. Not the weight of the amount eaten.',
+  '- the nutrition values PER 100 GRAMS of the food as eaten (cooked, if it was cooked), like on a nutrition label. Not for the amount eaten.',
+  'The workflow works out the amounts from these. Example: 1/2 cup of cooked basmati rice is unit "cup", count 0.5, grams_per_unit 160, carbs_g_per_100g 25 (the workflow works out 80 g and 20 g of carbs).',
   'Use typical Canadian nutrition values. Give your best realistic estimate; do not return zeros just because you are unsure. But when an item really has none (water, black coffee, tea, sweetener, sugar-free drinks), zero is the right answer.',
   '',
   'entry_type: "meal" for a meal, "snack" for a small item between meals, "drink" if it is only a beverage.',
@@ -68,8 +77,11 @@ const prompt = [
 ].join('\n');
 
 const num = { type: 'number' };
-const itemFields = ['name', 'portion', 'grams', 'calories_kcal', 'carbs_g', 'fibre_g', 'sugars_g',
-  'protein_g', 'fat_g', 'sat_fat_g', 'cholesterol_mg', 'sodium_mg'];
+// Nutrients the model gives per 100 g; "Parse & check" turns them into amounts.
+const NUTRIENTS = ['calories_kcal', 'carbs_g', 'fibre_g', 'sugars_g', 'protein_g',
+  'fat_g', 'sat_fat_g', 'cholesterol_mg', 'sodium_mg'];
+const itemProps = { name: { type: 'string' }, unit: { type: 'string' }, count: num, grams_per_unit: num };
+for (const k of NUTRIENTS) itemProps[`${k}_per_100g`] = num;
 const schema = {
   type: 'object',
   properties: {
@@ -81,21 +93,8 @@ const schema = {
       type: 'array',
       items: {
         type: 'object',
-        properties: {
-          name: { type: 'string' },
-          portion: { type: 'string' },
-          grams: num,
-          calories_kcal: num,
-          carbs_g: num,
-          fibre_g: num,
-          sugars_g: num,
-          protein_g: num,
-          fat_g: num,
-          sat_fat_g: num,
-          cholesterol_mg: num,
-          sodium_mg: num,
-        },
-        required: itemFields,
+        properties: itemProps,
+        required: Object.keys(itemProps),
       },
     },
   },
@@ -110,7 +109,7 @@ return [{
       model: OLLAMA_MODEL,
       stream: false,
       format: schema,
-      options: { temperature: 0 },
+      options: { temperature: 0, num_ctx: CONTEXT_TOKENS },
       messages: [entry.imageBase64
         ? { role: 'user', content: prompt, images: [entry.imageBase64] }
         : { role: 'user', content: prompt }],

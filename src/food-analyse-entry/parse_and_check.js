@@ -23,7 +23,11 @@ if (!raw) {
   } catch (e) {
     const m = raw.match(/\{[\s\S]*\}/);
     if (m) { try { parsed = JSON.parse(m[0]); } catch (e2) { /* handled below */ } }
-    if (!parsed) problems.push('Model answer was not valid JSON');
+    if (!parsed) {
+      problems.push(resp.done_reason === 'length'
+        ? 'Model answer was cut off (it ran out of room; raise CONTEXT_TOKENS in "Build Ollama request")'
+        : 'Model answer was not valid JSON');
+    }
   }
 }
 if (row.photo_path && !row.imageBase64) problems.push('Photo could not be loaded');
@@ -71,13 +75,51 @@ if (!parsed) {
   }];
 }
 
+// The model describes each item like a nutrition label: values per 100 g, the weight of
+// ONE whole unit (one cup, one slice) and how many units there were. The arithmetic
+// happens here, because small models are unreliable at it (asked for "one unit" of a
+// half cup, the model gave values for the half cup, so the half got applied twice).
+// Saved items hold the full amounts, so reports don't need to know about units.
+const ABBREVIATIONS = new Set(['g', 'kg', 'mg', 'ml', 'l', 'oz', 'fl oz', 'lb', 'tsp', 'tbsp']);
+// Weight units weigh the same whatever the food, so the model's number isn't needed.
+// (Asked for the weight of one oz of roast beef, the model gave the weight of all 8 oz.)
+const FIXED_GRAMS = { g: 1, gram: 1, kg: 1000, oz: 28.35, ounce: 28.35, lb: 453.6, pound: 453.6 };
+// Millilitres in one of each volume unit, for spotting impossible weights.
+const ML_PER_UNIT = { ml: 1, l: 1000, tsp: 5, tbsp: 15, cup: 250, 'fl oz': 29.6 };
+const MAX_G_PER_ML = 1.5;  // denser than honey isn't plausible for food
+const plural = (unit, count) => {
+  if (count === 1 || !unit || ABBREVIATIONS.has(unit.toLowerCase()) || /s$/i.test(unit)) return unit;
+  if (/(ch|sh|x)$/i.test(unit)) return `${unit}es`;
+  if (/[^aeiou]y$/i.test(unit)) return `${unit.slice(0, -1)}ies`;
+  return `${unit}s`;
+};
+let missingCount = false;
+let missingWeight = false;
+const tooHeavy = [];
 const items = (Array.isArray(parsed.items) ? parsed.items : []).map((it) => {
+  let count = toNum(it && it.count);
+  if (count === null || count === 0) { missingCount = true; count = 1; }
+  count = Math.round(count * 100) / 100;
+  const unit = String((it && it.unit) || '').trim();
+  const unitKey = unit.toLowerCase().replace(/s$/, '');
+  const fixed = FIXED_GRAMS[unitKey];
+  const perUnit = fixed || toNum(it && it.grams_per_unit);
+  if (perUnit === null || perUnit === 0) missingWeight = true;
+  const ml = ML_PER_UNIT[unitKey];
+  if (ml && perUnit && perUnit > ml * MAX_G_PER_ML) {
+    tooHeavy.push(`${(it && it.name) || 'item'} (${Math.round(perUnit)} g per ${unitKey})`);
+  }
+  const grams = perUnit ? perUnit * count : null;
   const clean = {
     name: String((it && it.name) || '').trim() || 'item',
-    portion: String((it && it.portion) || '').trim(),
-    grams: toNum(it && it.grams),
+    portion: unit ? `${count} ${plural(unit, count)}` : '',
+    count,
+    grams: grams === null ? null : Math.round(grams),
   };
-  for (const k of NUTRIENTS) clean[k] = round(k, toNum(it && it[k]));
+  for (const k of NUTRIENTS) {
+    const per100 = toNum(it && it[`${k}_per_100g`]);
+    clean[k] = per100 === null || grams === null ? null : round(k, (per100 * grams) / 100);
+  }
   return clean;
 });
 
@@ -96,6 +138,9 @@ if (parsed.is_food === false && !note) problems.push('Model did not see food or 
 if (parsed.confidence === 'low') problems.push('Model was unsure (low confidence)');
 if (!items.length) problems.push('No items identified');
 if (items.some((it) => it.carbs_g === null)) problems.push('Some items have no carb estimate');
+if (missingCount) problems.push('Some items had no count (counted as 1)');
+if (missingWeight) problems.push('Some items had no weight, so no nutrition');
+if (tooHeavy.length) problems.push(`Weight looks too high for: ${tooHeavy.join(', ')}`);
 if (totals.carbs_g !== null && totals.carbs_g > 300) problems.push('Carbs unusually high');
 if (totals.calories_kcal !== null && totals.calories_kcal > 3000) problems.push('Calories unusually high');
 if (!entryType) problems.push('Entry type missing');

@@ -66,7 +66,8 @@ The whole thing runs on a single homelab box with an 8 GB GTX 1080 and 16 GB of 
 **Food log**
 - One photo per upload, with an optional note for anything the photo can't show
 - The upload form closes as soon as the photo is saved; the estimate arrives in Discord a minute or so later
-- Itemised estimates (main food, sides, sauces, drinks, add-ins like cream) with totals added up in code, not by the model
+- Itemised estimates (main food, sides, sauces, drinks, add-ins like cream). The model gives nutrition-label values per 100 g and a unit and count for each item; the amounts and totals are worked out in code, not by the model
+- Ounces and pounds always use their real weight, and a cup or spoon that weighs more than any food could is flagged for a look
 - Who to believe, in order: your note, what the photo clearly shows, your defaults file, then the model's judgement for portions
 - Takes the time from the photo itself, so a lunch uploaded at night is logged at lunchtime
 - Uses the photo's GPS position to tell meals at home from meals out, without sending the location anywhere
