@@ -233,6 +233,7 @@ Statuses are the same in both photo tables:
 | Half a cup counted as a quarter | Asked for the values of "one unit", the model gave them for the half cup it saw, and the count of 0.5 was applied on top | The model gives per-100 g values and the weight of one whole unit; the code multiplies (decision 19) |
 | Answers for bigger meals cut off and saved as "not valid JSON" | Ollama's default 4,096-token context; the photo alone uses about 2,500 | An 8,192-token context, and a "cut off" message that names the setting (decision 22) |
 | 8 oz of roast beef logged as 1,816 g and 2,996 kcal | The model gave the weight of all 8 oz as the weight of one oz, despite the prompt saying an oz is 28 g | Weight units use their real weight in code (decision 20), and volume units get an impossible-weight check (decision 21) |
+| A note of "8 oz roast beef" with potatoes and vegetables gave 8 oz of each side too | Not yet known | **Open.** Correcting the amounts through the fix link works around it |
 
 ## Repository layout
 
